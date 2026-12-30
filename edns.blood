@@ -1,0 +1,392 @@
+/// RFC 6891 EDNS(0) OPT pseudo-record and standard EDNS options:
+/// NSID (RFC 5001), Client Subnet (RFC 7871), DNS Cookies (RFC 7873),
+/// Padding (RFC 7830), Extended DNS Errors (RFC 8914), and Unknown options.
+namespace dns_wire
+
+/// IANA EDNS(0) Option Codes (RFC 6891 and extensions).
+@derive(Copy, Eq, Show)
+pub enum EdnsCode {
+    /// `0` — Reserved (RFC 6891).
+    Zero,
+    /// `1` — Long-Lived Queries (RFC 8764).
+    Llq,
+    /// `2` — Update Lease.
+    Ul,
+    /// `3` — DNS Name Server Identifier (RFC 5001).
+    Nsid,
+    /// `5` — DNSSEC Algorithm Understood (RFC 6975).
+    Dau,
+    /// `6` — DS Hash Understood (RFC 6975).
+    Dhu,
+    /// `7` — NSEC3 Hash Understood (RFC 6975).
+    N3u,
+    /// `8` — EDNS Client Subnet (RFC 7871).
+    ClientSubnet,
+    /// `9` — EDNS EXPIRE (RFC 7314).
+    Expire,
+    /// `10` — DNS Cookies (RFC 7873).
+    Cookie,
+    /// `11` — edns-tcp-keepalive (RFC 7828).
+    Keepalive,
+    /// `12` — EDNS(0) Padding (RFC 7830).
+    Padding,
+    /// `13` — CHAIN Query Requests (RFC 7901).
+    Chain,
+    /// `15` — Extended DNS Errors (RFC 8914).
+    ExtendedDnsError,
+    /// Unassigned or custom EDNS option code.
+    Unknown(u16),
+}
+
+/// Convert a 16-bit wire option code into an `EdnsCode`.
+pub fn EdnsCode.from_u16(code: u16) -> EdnsCode {
+    match code {
+        0u16 => .Zero,
+        1u16 => .Llq,
+        2u16 => .Ul,
+        3u16 => .Nsid,
+        5u16 => .Dau,
+        6u16 => .Dhu,
+        7u16 => .N3u,
+        8u16 => .ClientSubnet,
+        9u16 => .Expire,
+        10u16 => .Cookie,
+        11u16 => .Keepalive,
+        12u16 => .Padding,
+        13u16 => .Chain,
+        15u16 => .ExtendedDnsError,
+        other => .Unknown(other),
+    }
+}
+
+/// Convert an `EdnsCode` into its 16-bit wire option code.
+pub fn EdnsCode.to_u16(code: EdnsCode) -> u16 {
+    match code {
+        .Zero => 0u16,
+        .Llq => 1u16,
+        .Ul => 2u16,
+        .Nsid => 3u16,
+        .Dau => 5u16,
+        .Dhu => 6u16,
+        .N3u => 7u16,
+        .ClientSubnet => 8u16,
+        .Expire => 9u16,
+        .Cookie => 10u16,
+        .Keepalive => 11u16,
+        .Padding => 12u16,
+        .Chain => 13u16,
+        .ExtendedDnsError => 15u16,
+        .Unknown(v) => v,
+    }
+}
+
+/// RFC 7871 EDNS Client Subnet (ECS) option payload.
+@derive(Copy, Eq, Show)
+pub struct ClientSubnet {
+    /// Truncated client IPv4 or IPv6 prefix address (host bits beyond `source_prefix` are zeroed).
+    pub address: IpAddr,
+    /// Significant prefix bits in the query (`0..=32` for IPv4, `0..=128` for IPv6).
+    pub source_prefix: u8,
+    /// Significant prefix bits covered by the response (`0` in queries).
+    pub scope_prefix: u8,
+}
+
+/// Number of address octets required to encode `prefix_bits` (`ceil(prefix_bits / 8)`).
+priv fn ecs_addr_len(prefix_bits: u8) -> u64 {
+    let p: u64 = prefix_bits.to_u64()
+    (p + 7u64) / 8u64
+}
+
+/// Bitmask keeping the top `prefix_bits % 8` bits of the final ECS address byte.
+priv fn ecs_last_byte_mask(prefix_bits: u8) -> u8 {
+    let rem: u8 = prefix_bits & 7u8
+    if rem == 0u8 {
+        0xFFu8
+    } else {
+        (0xFFu16 << (8u16 - rem.to_u16())).to_u8()
+    }
+}
+
+/// Encode a `ClientSubnet` option payload into `out`.
+pub fn encode_client_subnet(ecs: ClientSubnet, mut out: std.bytes.Bytes) -> () fails { DnsError } {
+    let alen: u64 = ecs_addr_len(ecs.source_prefix)
+    let last_mask: u8 = ecs_last_byte_mask(ecs.source_prefix)
+    match ecs.address {
+        .V4(v4) => {
+            if ecs.source_prefix > 32u8 || ecs.scope_prefix > 32u8 {
+                fail .InvalidClientSubnet { at: 0u64 }
+            }
+            out.push_u16_be(1u16)
+            out.push_byte(ecs.source_prefix)
+            out.push_byte(ecs.scope_prefix)
+            for i in 0u64..alen {
+                let b: u8 = v4.octets[i]
+                if i + 1u64 == alen {
+                    out.push_byte(b & last_mask)
+                } else {
+                    out.push_byte(b)
+                }
+            }
+        },
+        .V6(v6) => {
+            if ecs.source_prefix > 128u8 || ecs.scope_prefix > 128u8 {
+                fail .InvalidClientSubnet { at: 0u64 }
+            }
+            out.push_u16_be(2u16)
+            out.push_byte(ecs.source_prefix)
+            out.push_byte(ecs.scope_prefix)
+            for i in 0u64..alen {
+                let b: u8 = v6.octets[i]
+                if i + 1u64 == alen {
+                    out.push_byte(b & last_mask)
+                } else {
+                    out.push_byte(b)
+                }
+            }
+        },
+    }
+}
+
+/// Decode a `ClientSubnet` option payload from `data` (at message byte offset `base_offset`).
+pub fn decode_client_subnet(data: [u8], base_offset: u64) -> ClientSubnet fails { DnsError } {
+    if data.len() < 4u64 {
+        fail .InvalidClientSubnet { at: base_offset }
+    }
+    let family: u16 = std.bytes.load_u16_be(data, 0u64)
+    let source_prefix: u8 = data[2u64]
+    let scope_prefix: u8 = data[3u64]
+    let alen: u64 = ecs_addr_len(source_prefix)
+    let last_mask: u8 = ecs_last_byte_mask(source_prefix)
+
+    if family == 1u16 {
+        if source_prefix > 32u8 || scope_prefix > 32u8 || data.len() != 4u64 + alen {
+            fail .InvalidClientSubnet { at: base_offset }
+        }
+        let octets: [u8; 4] = [0u8; 4]
+        for i in 0u64..alen {
+            let b: u8 = data[4u64 + i]
+            if i + 1u64 == alen && (b & ~last_mask) != 0u8 {
+                fail .InvalidClientSubnet { at: base_offset + 4u64 + i }
+            }
+            octets[i] = b
+        }
+        ClientSubnet { address: .V4(Ipv4Addr { octets }), source_prefix, scope_prefix }
+    } else if family == 2u16 {
+        if source_prefix > 128u8 || scope_prefix > 128u8 || data.len() != 4u64 + alen {
+            fail .InvalidClientSubnet { at: base_offset }
+        }
+        let octets: [u8; 16] = [0u8; 16]
+        for i in 0u64..alen {
+            let b: u8 = data[4u64 + i]
+            if i + 1u64 == alen && (b & ~last_mask) != 0u8 {
+                fail .InvalidClientSubnet { at: base_offset + 4u64 + i }
+            }
+            octets[i] = b
+        }
+        ClientSubnet { address: .V6(Ipv6Addr { octets }), source_prefix, scope_prefix }
+    } else {
+        fail .InvalidClientSubnet { at: base_offset }
+    }
+}
+
+/// RFC 7873 DNS Cookie option payload (8-byte client cookie + optional 8..=32-byte server cookie).
+@derive(Eq, Show)
+pub struct DnsCookie {
+    /// Fixed 8-byte client cookie.
+    pub client: [u8; 8],
+    /// Optional server cookie (empty in initial requests, 8..=32 bytes in responses).
+    pub server: Vec<u8>,
+}
+
+/// RFC 8914 Extended DNS Error (EDE) option payload.
+@derive(Eq, Show)
+pub struct ExtendedDnsError {
+    /// 16-bit IANA Extended DNS Error INFO-CODE.
+    pub info_code: u16,
+    /// Optional UTF-8 EXTRA-TEXT diagnostic string.
+    pub extra_text: str,
+}
+
+/// Typed EDNS(0) option stored inside an OPT record's RDATA.
+@derive(Eq, Show)
+pub enum EdnsOption {
+    /// RFC 7871 Client Subnet (option code `8`).
+    ClientSubnet(ClientSubnet),
+    /// RFC 7873 DNS Cookie (option code `10`).
+    Cookie(DnsCookie),
+    /// RFC 5001 Name Server Identifier (option code `3`).
+    Nsid(Vec<u8>),
+    /// RFC 7830 Padding (option code `12`).
+    Padding(Vec<u8>),
+    /// RFC 8914 Extended DNS Error (option code `15`).
+    ExtendedDnsError(ExtendedDnsError),
+    /// Any other EDNS(0) option preserved losslessly.
+    Unknown { pub code: u16, pub data: Vec<u8> },
+}
+
+/// Return the wire option code for an `EdnsOption`.
+pub fn EdnsOption.code(opt: EdnsOption) -> EdnsCode {
+    match opt {
+        .ClientSubnet(_) => .ClientSubnet,
+        .Cookie(_) => .Cookie,
+        .Nsid(_) => .Nsid,
+        .Padding(_) => .Padding,
+        .ExtendedDnsError(_) => .ExtendedDnsError,
+        .Unknown { code, .. } => EdnsCode.from_u16(code),
+    }
+}
+
+/// Encode a sequence of `EdnsOption` values into `out` as RFC 6891 `{code, length, data}` tuples.
+pub fn encode_edns_options(options: [EdnsOption], mut out: std.bytes.Bytes) -> () fails { DnsError } {
+    for i in 0u64..options.len() {
+        let opt_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let code_u16: u16 = match options[i] {
+            .ClientSubnet(ecs) => {
+                encode_client_subnet(ecs, mut opt_buf)?
+                8u16
+            },
+            .Cookie(ck) => {
+                let slen: u64 = ck.server.len()
+                if slen != 0u64 && (slen < 8u64 || slen > 32u64) {
+                    fail .InvalidCookieLength { len: 8u64 + slen }
+                }
+                opt_buf.push_bytes(ck.client)
+                opt_buf.push_bytes(ck.server.view_of())
+                10u16
+            },
+            .Nsid(nsid) => {
+                opt_buf.push_bytes(nsid.view_of())
+                3u16
+            },
+            .Padding(pad) => {
+                opt_buf.push_bytes(pad.view_of())
+                12u16
+            },
+            .ExtendedDnsError(ede) => {
+                opt_buf.push_u16_be(ede.info_code)
+                opt_buf.push_str(ede.extra_text)
+                15u16
+            },
+            .Unknown { code, data } => {
+                opt_buf.push_bytes(data.view_of())
+                code
+            },
+        }
+        if opt_buf.len() > 65535u64 {
+            fail .RdataTooLong { len: opt_buf.len() }
+        }
+        out.push_u16_be(code_u16)
+        out.push_u16_be(opt_buf.len().to_u16())
+        out.push_bytes(opt_buf.view_of())
+    }
+}
+
+/// Decode all RFC 6891 `{code, length, data}` options from an OPT record's RDATA slice.
+pub fn decode_edns_options(rdata: [u8], base_offset: u64) -> Vec<EdnsOption> fails { DnsError } {
+    let options: Vec<EdnsOption> = Vec.new<EdnsOption>()
+    let pos: u64 = 0u64
+    let rlen: u64 = rdata.len()
+
+    while pos < rlen {
+        if pos + 4u64 > rlen {
+            fail .InvalidEdns { at: base_offset + pos }
+        }
+        let code: u16 = std.bytes.load_u16_be(rdata, pos)
+        let opt_len: u64 = std.bytes.load_u16_be(rdata, pos + 2u64).to_u64()
+        let data_start: u64 = pos + 4u64
+        let data_end: u64 = data_start + opt_len
+        if data_end > rlen {
+            fail .InvalidEdns { at: base_offset + pos }
+        }
+        let slice: [u8] = rdata[data_start..data_end]
+        let opt: EdnsOption = match code {
+            3u16 => .Nsid(slice.to_vec()),
+            8u16 => .ClientSubnet(decode_client_subnet(slice, base_offset + data_start)?),
+            10u16 => {
+                if opt_len != 8u64 && (opt_len < 16u64 || opt_len > 40u64) {
+                    fail .InvalidCookieLength { len: opt_len }
+                }
+                let client: [u8; 8] = [
+                    slice[0u64], slice[1u64], slice[2u64], slice[3u64],
+                    slice[4u64], slice[5u64], slice[6u64], slice[7u64],
+                ]
+                let server: Vec<u8> = if opt_len > 8u64 {
+                    slice[8u64..opt_len].to_vec()
+                } else {
+                    Vec.new<u8>()
+                }
+                .Cookie(DnsCookie { client, server })
+            },
+            12u16 => .Padding(slice.to_vec()),
+            15u16 => {
+                if opt_len < 2u64 {
+                    fail .InvalidEdns { at: base_offset + data_start }
+                }
+                let info_code: u16 = std.bytes.load_u16_be(slice, 0u64)
+                let extra_text: str = try {
+                    std.text.from_utf8_slice(slice[2u64..opt_len])?
+                } catch {
+                    std.Malformed { at } => fail .InvalidUtf8 { at: base_offset + data_start + 2u64 + at }
+                }
+                .ExtendedDnsError(ExtendedDnsError { info_code, extra_text })
+            },
+            _ => .Unknown { code, data: slice.to_vec() },
+        }
+        options.push(move opt)
+        pos = data_end
+    }
+    options
+}
+
+/// Decoded RFC 6891 EDNS(0) pseudo-record metadata and options.
+@derive(Eq, Show)
+pub struct Edns {
+    /// Requestor/responder UDP payload size (encoded in OPT RR `CLASS` field).
+    pub udp_payload_size: u16,
+    /// Upper 8 bits of the 12-bit extended RCODE (bits 24..31 of OPT RR `TTL`).
+    pub extended_rcode: u8,
+    /// EDNS version number (bits 16..23 of OPT RR `TTL`; `0` for EDNS0).
+    pub version: u8,
+    /// DNSSEC OK (`DO`) flag (bit 15 of OPT RR `TTL`, mask `0x8000`).
+    pub dnssec_ok: bool,
+    /// Remaining 15 reserved `Z` flag bits (mask `0x7FFF`, must be zero on send).
+    pub z_flags: u16,
+    /// Variable-length list of EDNS(0) options in wire order.
+    pub options: Vec<EdnsOption>,
+}
+
+/// Construct a default EDNS0 record (`version = 0`, `extended_rcode = 0`, `z_flags = 0`).
+pub fn Edns.new(udp_payload_size: u16, dnssec_ok: bool) -> Edns {
+    Edns {
+        udp_payload_size,
+        extended_rcode: 0u8,
+        version: 0u8,
+        dnssec_ok,
+        z_flags: 0u16,
+        options: Vec.new<EdnsOption>(),
+    }
+}
+
+/// Pack EDNS `extended_rcode`, `version`, `dnssec_ok`, and `z_flags` into the 32-bit OPT TTL field.
+pub fn Edns.ttl_wire(e: Edns) -> u32 {
+    let ext: u32 = e.extended_rcode.to_u32() << 24u32
+    let ver: u32 = e.version.to_u32() << 16u32
+    let do_bit: u32 = if e.dnssec_ok { 0x8000u32 } else { 0u32 }
+    let z: u32 = (e.z_flags & 0x7FFFu16).to_u32()
+    ext | ver | do_bit | z
+}
+
+/// Decode an `Edns` struct from an OPT RR's CLASS (`udp_payload_size`), TTL, and RDATA bytes.
+pub fn Edns.from_wire_fields(
+    udp_payload_size: u16,
+    ttl: u32,
+    rdata: [u8],
+    base_offset: u64,
+) -> Edns fails { DnsError } {
+    let extended_rcode: u8 = ((ttl >> 24u32) & 0xFFu32).to_u8()
+    let version: u8 = ((ttl >> 16u32) & 0xFFu32).to_u8()
+    let dnssec_ok: bool = (ttl & 0x8000u32) != 0u32
+    let z_flags: u16 = (ttl & 0x7FFFu32).to_u16()
+    let options: Vec<EdnsOption> = decode_edns_options(rdata, base_offset)?
+    Edns { udp_payload_size, extended_rcode, version, dnssec_ok, z_flags, options }
+}

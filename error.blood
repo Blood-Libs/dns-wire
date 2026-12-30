@@ -1,0 +1,131 @@
+/// Error types for DNS wire-format encoding/decoding, domain name validation,
+/// EDNS0, DNSSEC, SVCB/HTTPS, DoH/TCP framing, and RFC 1035 zonefile parsing.
+namespace dns_wire
+
+/// Errors returned while decoding, validating, encoding, or parsing DNS messages and zonefiles.
+@derive(Copy, Eq, Show)
+pub enum DnsError {
+    /// Input buffer or string is empty.
+    Empty,
+    /// Input ended prematurely at byte `at` when `needed` bytes were required.
+    Truncated { pub at: u64, pub needed: u64 },
+    /// Unexpected trailing bytes remained after parsing a fixed-length record or frame at byte `at`.
+    TrailingBytes { pub at: u64 },
+    /// A domain label exceeded the RFC 1035 maximum of 63 octets.
+    LabelTooLong { pub len: u64 },
+    /// Total uncompressed wire length of a domain name exceeded the RFC 1035 maximum of 255 octets.
+    NameTooLong { pub len: u64 },
+    /// An unexpected empty label occurred inside a domain name at byte `at`.
+    EmptyLabel { pub at: u64 },
+    /// Malformed domain name text or escape sequence at byte `at`.
+    InvalidName { pub at: u64 },
+    /// Compression pointer target `target` at byte `at` is out of bounds or malformed.
+    InvalidPointer { pub at: u64, pub target: u64 },
+    /// Compression pointer at byte `at` points forward to `target` (forbidden to prevent DoS).
+    ForwardPointer { pub at: u64, pub target: u64 },
+    /// Compression pointer chain formed a cycle involving byte `at`.
+    PointerLoop { pub at: u64 },
+    /// Compression pointer chain exceeded the maximum allowed hop count at byte `at`.
+    PointerDepthExceeded { pub at: u64 },
+    /// Reserved RFC 1035 label type bits (`0x40` or `0x80`) encountered at byte `at`.
+    InvalidLabelType { pub at: u64, pub bits: u8 },
+    /// Resource record RDATA length did not match expected structure.
+    InvalidRdataLength { pub expected: u64, pub found: u64 },
+    /// Encoded RDATA or option payload exceeded the 16-bit wire limit (65535 octets).
+    RdataTooLong { pub len: u64 },
+    /// Character-string exceeded 255 octets or was truncated at byte `at`.
+    InvalidCharacterString { pub at: u64 },
+    /// Invalid UTF-8 sequence where UTF-8 is required (e.g. EDE extra-text) at byte `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Malformed EDNS0 OPT pseudo-record or misplaced OPT outside Additional section at byte `at`.
+    InvalidEdns { pub at: u64 },
+    /// Message contained more than one EDNS0 OPT record (RFC 6891 §6.1.1).
+    MultipleOptRecords,
+    /// EDNS0 OPT record had a non-root owner name (RFC 6891 §6.1.2 requires `.`).
+    InvalidOptOwner,
+    /// Malformed EDNS0 Client Subnet option (RFC 7871) at byte `at`.
+    InvalidClientSubnet { pub at: u64 },
+    /// EDNS0 DNS Cookie length was invalid (RFC 7873 requires 8 or 16..=40 bytes).
+    InvalidCookieLength { pub len: u64 },
+    /// DNSKEY protocol field was not `3` (RFC 4034 §2.1.2).
+    InvalidDnskeyProtocol { pub protocol: u8 },
+    /// Malformed NSEC/NSEC3 Type Bit Maps encoding (RFC 4034 §4.1.2) at byte `at`.
+    InvalidNsecBitmap { pub at: u64 },
+    /// Malformed SVCB/HTTPS SvcParam value or syntax (RFC 9460) at byte `at`.
+    InvalidSvcParam { pub at: u64 },
+    /// SVCB/HTTPS SvcParam keys were not in strictly increasing numeric order at byte `at`.
+    SvcParamsOutOfOrder { pub at: u64 },
+    /// Duplicate SVCB/HTTPS SvcParam key encountered.
+    DuplicateSvcParam { pub key: u16 },
+    /// Malformed RFC 8484 DoH `dns` base64url query parameter at byte `at`.
+    InvalidBase64Url { pub at: u64 },
+    /// Malformed or truncated RFC 1035 §4.2.2 TCP length-prefixed DNS frame.
+    InvalidTcpFrame { pub expected: u64, pub found: u64 },
+    /// Encoded DNS message exceeded maximum wire length (65535 octets).
+    MessageTooLarge { pub len: u64 },
+    /// Output slice provided to a zero-alloc encoder was too small.
+    BufferTooSmall { pub needed: u64, pub available: u64 },
+    /// Syntax error while parsing an RFC 1035 master zonefile at `line`:`col`.
+    ZoneSyntax { pub line: u64, pub col: u64 },
+    /// Relative domain name or `@` used in zonefile without an active `$ORIGIN`.
+    MissingOrigin { pub line: u64 },
+    /// Invalid TTL value or shorthand duration in zonefile at `line`.
+    InvalidTtl { pub line: u64 },
+    /// Invalid IPv4 or IPv6 address literal at `line` (or `0` outside zonefiles).
+    InvalidAddress { pub line: u64 },
+    /// Invalid hexadecimal string or odd hex digit count at `line`.
+    InvalidHex { pub line: u64 },
+    /// Invalid Base64 string in zonefile RDATA at `line`.
+    InvalidBase64 { pub line: u64 },
+    /// Invalid Base32Hex string in NSEC3 zonefile RDATA at `line`.
+    InvalidBase32 { pub line: u64 },
+    /// Unrecognized RR type mnemonic or malformed `TYPEnnn` token at `line`.
+    UnknownRecordType { pub line: u64 },
+    /// Directive or record form not supported in pure sans-I/O mode (e.g. `$INCLUDE`) at `line`.
+    UnsupportedDirective { pub line: u64 },
+}
+
+/// Format a `DnsError` as a human-readable diagnostic message.
+pub fn DnsError.format(e: DnsError) -> str {
+    match e {
+        .Empty => "DNS input is empty",
+        .Truncated { at, needed } => "truncated DNS data at byte ${at}: needed ${needed} more byte(s)",
+        .TrailingBytes { at } => "unexpected trailing bytes starting at byte ${at}",
+        .LabelTooLong { len } => "DNS label length ${len} exceeds RFC 1035 limit of 63 bytes",
+        .NameTooLong { len } => "DNS domain name wire length ${len} exceeds RFC 1035 limit of 255 bytes",
+        .EmptyLabel { at } => "unexpected empty DNS label at byte ${at}",
+        .InvalidName { at } => "malformed DNS domain name at byte ${at}",
+        .InvalidPointer { at, target } => "invalid DNS compression pointer at byte ${at} targeting offset ${target}",
+        .ForwardPointer { at, target } => "forward DNS compression pointer at byte ${at} targeting offset ${target}",
+        .PointerLoop { at } => "DNS compression pointer cycle detected at byte ${at}",
+        .PointerDepthExceeded { at } => "DNS compression pointer hop limit exceeded at byte ${at}",
+        .InvalidLabelType { at, bits } => "reserved DNS label type bits 0x${bits} at byte ${at}",
+        .InvalidRdataLength { expected, found } => "invalid RDATA length: expected ${expected} byte(s), found ${found}",
+        .RdataTooLong { len } => "encoded RDATA length ${len} exceeds 65535-byte wire limit",
+        .InvalidCharacterString { at } => "invalid DNS character-string at byte ${at}",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte ${at}",
+        .InvalidEdns { at } => "malformed or misplaced EDNS0 OPT record at byte ${at}",
+        .MultipleOptRecords => "DNS message contains more than one EDNS0 OPT record",
+        .InvalidOptOwner => "EDNS0 OPT record owner name must be the root domain '.'",
+        .InvalidClientSubnet { at } => "invalid EDNS0 Client Subnet option at byte ${at}",
+        .InvalidCookieLength { len } => "invalid EDNS0 DNS Cookie length ${len} (expected 8 or 16..=40 bytes)",
+        .InvalidDnskeyProtocol { protocol } => "invalid DNSKEY protocol ${protocol} (RFC 4034 requires 3)",
+        .InvalidNsecBitmap { at } => "invalid NSEC/NSEC3 type bit map at byte ${at}",
+        .InvalidSvcParam { at } => "invalid SVCB/HTTPS SvcParam at byte ${at}",
+        .SvcParamsOutOfOrder { at } => "SVCB/HTTPS SvcParam keys are not in strictly increasing order at byte ${at}",
+        .DuplicateSvcParam { key } => "duplicate SVCB/HTTPS SvcParam key ${key}",
+        .InvalidBase64Url { at } => "invalid DoH base64url query parameter at byte ${at}",
+        .InvalidTcpFrame { expected, found } => "invalid DNS TCP frame: expected ${expected} byte(s), found ${found}",
+        .MessageTooLarge { len } => "encoded DNS message length ${len} exceeds 65535-byte limit",
+        .BufferTooSmall { needed, available } => "output buffer too small: needed ${needed} byte(s), available ${available}",
+        .ZoneSyntax { line, col } => "zonefile syntax error at line ${line}, column ${col}",
+        .MissingOrigin { line } => "relative domain name or '@' without active $$ORIGIN at line ${line}",
+        .InvalidTtl { line } => "invalid TTL specification at line ${line}",
+        .InvalidAddress { line } => "invalid IP address literal at line ${line}",
+        .InvalidHex { line } => "invalid hexadecimal data at line ${line}",
+        .InvalidBase64 { line } => "invalid Base64 data at line ${line}",
+        .InvalidBase32 { line } => "invalid Base32Hex data at line ${line}",
+        .UnknownRecordType { line } => "unknown or invalid DNS RR type at line ${line}",
+        .UnsupportedDirective { line } => "unsupported zonefile directive at line ${line} (sans-I/O mode)",
+    }
+}

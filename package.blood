@@ -1,0 +1,10 @@
+/// Pure Blood sans-I/O DNS wire-format codec, EDNS0, DNSSEC, SVCB/HTTPS,
+/// DoH/TCP framing helpers, and RFC 1035 master zonefile parser & formatter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "dns_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,1619 @@
+/// DNS Resource Record classes, types, typed RDATA structures (classic RFC 1035,
+/// RFC 2782 SRV, RFC 8659 CAA, RFC 2915/3403 NAPTR, RFC 4255 SSHFP, RFC 6698 TLSA,
+/// RFC 9460 SVCB/HTTPS, RFC 4034/5155 DNSSEC, RFC 3597 Unknown), and wire codecs.
+namespace dns_wire
+
+/// DNS Resource Record class (RFC 1035 / RFC 2136 / RFC 6895).
+@derive(Copy, Eq, Show)
+pub enum RecordClass {
+    /// `1` — Internet (`IN`).
+    In,
+    /// `3` — Chaos (`CH`).
+    Ch,
+    /// `4` — Hesiod (`HS`).
+    Hs,
+    /// `254` — None (`NONE`, RFC 2136).
+    None,
+    /// `255` — Any (`ANY` / `*`).
+    Any,
+    /// Any other 16-bit class value (e.g. `CLASSnnn` or EDNS0 payload size).
+    Unknown(u16),
+}
+
+/// Convert a 16-bit wire value into a `RecordClass`.
+pub fn RecordClass.from_u16(v: u16) -> RecordClass {
+    match v {
+        1u16 => .In,
+        3u16 => .Ch,
+        4u16 => .Hs,
+        254u16 => .None,
+        255u16 => .Any,
+        other => .Unknown(other),
+    }
+}
+
+/// Convert a `RecordClass` into its 16-bit wire value.
+pub fn RecordClass.to_u16(c: RecordClass) -> u16 {
+    match c {
+        .In => 1u16,
+        .Ch => 3u16,
+        .Hs => 4u16,
+        .None => 254u16,
+        .Any => 255u16,
+        .Unknown(v) => v,
+    }
+}
+
+/// Format a `RecordClass` in RFC 1035 / RFC 3597 presentation format.
+pub fn RecordClass.to_str(c: RecordClass) -> str {
+    match c {
+        .In => "IN",
+        .Ch => "CH",
+        .Hs => "HS",
+        .None => "NONE",
+        .Any => "ANY",
+        .Unknown(v) => "CLASS${v}",
+    }
+}
+
+/// Parse an ASCII `RecordClass` mnemonic (`IN`, `CH`, `HS`, `NONE`, `ANY`, or `CLASSnnn`).
+pub fn RecordClass.parse(s: str) -> Option<RecordClass> {
+    let up: str = ascii_upper_str(s)
+    if up == "IN" {
+        return .Some(.In)
+    }
+    if up == "CH" {
+        return .Some(.Ch)
+    }
+    if up == "HS" {
+        return .Some(.Hs)
+    }
+    if up == "NONE" {
+        return .Some(.None)
+    }
+    if up == "ANY" {
+        return .Some(.Any)
+    }
+    if up.starts_with("CLASS") && up.len() > 5u64 {
+        let num_s: str = up[5u64..up.len()]
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if parsed is .Some(v) && v <= 65535u64 {
+            return .Some(RecordClass.from_u16(v.to_u16()))
+        }
+    }
+    .None
+}
+
+/// DNS Resource Record Type (`RRTYPE` / `QTYPE`).
+@derive(Copy, Eq, Show)
+pub enum RecordType {
+    /// `1` — IPv4 host address (RFC 1035).
+    A,
+    /// `2` — Authoritative name server (RFC 1035).
+    Ns,
+    /// `5` — Canonical name alias (RFC 1035).
+    Cname,
+    /// `6` — Start of a zone of authority (RFC 1035).
+    Soa,
+    /// `12` — Domain name pointer (RFC 1035).
+    Ptr,
+    /// `13` — Host information (RFC 1035).
+    Hinfo,
+    /// `15` — Mail exchange (RFC 1035).
+    Mx,
+    /// `16` — Text strings (RFC 1035).
+    Txt,
+    /// `28` — IPv6 host address (RFC 3596).
+    Aaaa,
+    /// `33` — Service locator (RFC 2782).
+    Srv,
+    /// `35` — Naming Authority Pointer (RFC 2915 / RFC 3403).
+    Naptr,
+    /// `41` — EDNS(0) OPT pseudo-record (RFC 6891).
+    Opt,
+    /// `43` — Delegation Signer (RFC 4034).
+    Ds,
+    /// `44` — SSH Key Fingerprint (RFC 4255).
+    Sshfp,
+    /// `46` — DNSSEC Signature (RFC 4034).
+    Rrsig,
+    /// `47` — Next Secure record (RFC 4034).
+    Nsec,
+    /// `48` — DNSSEC Public Key (RFC 4034).
+    Dnskey,
+    /// `50` — NSEC version 3 (RFC 5155).
+    Nsec3,
+    /// `51` — NSEC3 parameters (RFC 5155).
+    Nsec3Param,
+    /// `52` — DANE TLS Authentication (RFC 6698).
+    Tlsa,
+    /// `64` — Service Binding (RFC 9460).
+    Svcb,
+    /// `65` — HTTPS Service Binding (RFC 9460).
+    Https,
+    /// `251` — Incremental zone transfer (RFC 1995).
+    Ixfr,
+    /// `252` — Full zone transfer (RFC 1035).
+    Axfr,
+    /// `255` — All cached records (`ANY` / `*`, RFC 1035).
+    Any,
+    /// `257` — Certification Authority Authorization (RFC 8659).
+    Caa,
+    /// Any other 16-bit RRTYPE code (RFC 3597).
+    Unknown(u16),
+}
+
+/// Convert a 16-bit wire value into a `RecordType`.
+pub fn RecordType.from_u16(v: u16) -> RecordType {
+    match v {
+        1u16 => .A,
+        2u16 => .Ns,
+        5u16 => .Cname,
+        6u16 => .Soa,
+        12u16 => .Ptr,
+        13u16 => .Hinfo,
+        15u16 => .Mx,
+        16u16 => .Txt,
+        28u16 => .Aaaa,
+        33u16 => .Srv,
+        35u16 => .Naptr,
+        41u16 => .Opt,
+        43u16 => .Ds,
+        44u16 => .Sshfp,
+        46u16 => .Rrsig,
+        47u16 => .Nsec,
+        48u16 => .Dnskey,
+        50u16 => .Nsec3,
+        51u16 => .Nsec3Param,
+        52u16 => .Tlsa,
+        64u16 => .Svcb,
+        65u16 => .Https,
+        251u16 => .Ixfr,
+        252u16 => .Axfr,
+        255u16 => .Any,
+        257u16 => .Caa,
+        other => .Unknown(other),
+    }
+}
+
+/// Convert a `RecordType` into its 16-bit wire code.
+pub fn RecordType.to_u16(rt: RecordType) -> u16 {
+    match rt {
+        .A => 1u16,
+        .Ns => 2u16,
+        .Cname => 5u16,
+        .Soa => 6u16,
+        .Ptr => 12u16,
+        .Hinfo => 13u16,
+        .Mx => 15u16,
+        .Txt => 16u16,
+        .Aaaa => 28u16,
+        .Srv => 33u16,
+        .Naptr => 35u16,
+        .Opt => 41u16,
+        .Ds => 43u16,
+        .Sshfp => 44u16,
+        .Rrsig => 46u16,
+        .Nsec => 47u16,
+        .Dnskey => 48u16,
+        .Nsec3 => 50u16,
+        .Nsec3Param => 51u16,
+        .Tlsa => 52u16,
+        .Svcb => 64u16,
+        .Https => 65u16,
+        .Ixfr => 251u16,
+        .Axfr => 252u16,
+        .Any => 255u16,
+        .Caa => 257u16,
+        .Unknown(v) => v,
+    }
+}
+
+/// Return `true` iff RFC 1035 / RFC 3597 §4 permits domain name compression inside this RRtype's RDATA.
+///
+/// Only the well-known RFC 1035 RRtypes (`NS`, `CNAME`, `PTR`, `MX`, `SOA`) allow embedded RDATA
+/// name compression. Newer types (`SRV`, `NAPTR`, `SVCB`, `HTTPS`, `NSEC`, `RRSIG`, `CAA`, etc.)
+/// and all unknown RRtypes MUST NOT compress embedded domain names.
+pub fn RecordType.allows_name_compression(rt: RecordType) -> bool {
+    match rt {
+        .Ns | .Cname | .Ptr | .Mx | .Soa => true,
+        _ => false,
+    }
+}
+
+/// Format a `RecordType` as its IANA mnemonic or RFC 3597 `TYPEnnn` representation.
+pub fn RecordType.to_str(rt: RecordType) -> str {
+    match rt {
+        .A => "A",
+        .Ns => "NS",
+        .Cname => "CNAME",
+        .Soa => "SOA",
+        .Ptr => "PTR",
+        .Hinfo => "HINFO",
+        .Mx => "MX",
+        .Txt => "TXT",
+        .Aaaa => "AAAA",
+        .Srv => "SRV",
+        .Naptr => "NAPTR",
+        .Opt => "OPT",
+        .Ds => "DS",
+        .Sshfp => "SSHFP",
+        .Rrsig => "RRSIG",
+        .Nsec => "NSEC",
+        .Dnskey => "DNSKEY",
+        .Nsec3 => "NSEC3",
+        .Nsec3Param => "NSEC3PARAM",
+        .Tlsa => "TLSA",
+        .Svcb => "SVCB",
+        .Https => "HTTPS",
+        .Ixfr => "IXFR",
+        .Axfr => "AXFR",
+        .Any => "ANY",
+        .Caa => "CAA",
+        .Unknown(v) => "TYPE${v}",
+    }
+}
+
+/// Parse an ASCII `RecordType` mnemonic (case-insensitive) or RFC 3597 `TYPEnnn` token.
+pub fn RecordType.parse(s: str) -> Option<RecordType> {
+    let up: str = ascii_upper_str(s)
+    if up == "A" { return .Some(.A) }
+    if up == "NS" { return .Some(.Ns) }
+    if up == "CNAME" { return .Some(.Cname) }
+    if up == "SOA" { return .Some(.Soa) }
+    if up == "PTR" { return .Some(.Ptr) }
+    if up == "HINFO" { return .Some(.Hinfo) }
+    if up == "MX" { return .Some(.Mx) }
+    if up == "TXT" { return .Some(.Txt) }
+    if up == "AAAA" { return .Some(.Aaaa) }
+    if up == "SRV" { return .Some(.Srv) }
+    if up == "NAPTR" { return .Some(.Naptr) }
+    if up == "OPT" { return .Some(.Opt) }
+    if up == "DS" { return .Some(.Ds) }
+    if up == "SSHFP" { return .Some(.Sshfp) }
+    if up == "RRSIG" { return .Some(.Rrsig) }
+    if up == "NSEC" { return .Some(.Nsec) }
+    if up == "DNSKEY" { return .Some(.Dnskey) }
+    if up == "NSEC3" { return .Some(.Nsec3) }
+    if up == "NSEC3PARAM" { return .Some(.Nsec3Param) }
+    if up == "TLSA" { return .Some(.Tlsa) }
+    if up == "SVCB" { return .Some(.Svcb) }
+    if up == "HTTPS" { return .Some(.Https) }
+    if up == "IXFR" { return .Some(.Ixfr) }
+    if up == "AXFR" { return .Some(.Axfr) }
+    if up == "ANY" { return .Some(.Any) }
+    if up == "CAA" { return .Some(.Caa) }
+    if up.starts_with("TYPE") && up.len() > 4u64 {
+        let num_s: str = up[4u64..up.len()]
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if parsed is .Some(v) && v <= 65535u64 {
+            return .Some(RecordType.from_u16(v.to_u16()))
+        }
+    }
+    .None
+}
+
+/// Numeric ordering for `RecordType` by 16-bit RRTYPE code.
+impl std.Ord for RecordType {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let ua: u16 = a.to_u16()
+        let ub: u16 = b.to_u16()
+        if ua < ub {
+            .Less
+        } else if ua > ub {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    fn unordered(_x: Self) -> bool { false }
+}
+
+/// Convert an ASCII string to uppercase (non-ASCII bytes left untouched).
+pub fn ascii_upper_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Convert an ASCII string to lowercase (non-ASCII bytes left untouched).
+pub fn ascii_lower_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+// --- Classic & Modern RDATA Payloads ---
+
+/// MX record data (RFC 1035 §3.3.9).
+@derive(Eq, Show)
+pub struct MxData {
+    pub preference: u16,
+    pub exchange: Name,
+}
+
+/// TXT record data (RFC 1035 §3.3.14): one or more character-strings (each 0..=255 bytes).
+@derive(Eq, Show)
+pub struct TxtData {
+    pub strings: Vec<Vec<u8>>,
+}
+
+/// Construct a `TxtData` by splitting an UTF-8 string into <= 255-byte chunks (at least one chunk).
+pub fn TxtData.from_str(s: str) -> TxtData {
+    let strings: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    if s.is_empty() {
+        strings.push(Vec.new<u8>())
+        return TxtData { strings }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+    while pos < n {
+        let end: u64 = if pos + 255u64 < n { pos + 255u64 } else { n }
+        let chunk: Vec<u8> = Vec.with_capacity<u8>(end - pos)
+        for i in pos..end {
+            chunk.push(s.byte(i))
+        }
+        strings.push(move chunk)
+        pos = end
+    }
+    TxtData { strings }
+}
+
+/// Concatenate all character-strings of a `TxtData` into a single byte vector.
+pub fn TxtData.concat_bytes(t: TxtData) -> Vec<u8> {
+    let total: u64 = 0u64
+    for i in 0u64..t.strings.len() {
+        total += t.strings[i].len()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0u64..t.strings.len() {
+        let s: [u8] = t.strings[i].view_of()
+        for j in 0u64..s.len() {
+            out.push(s[j])
+        }
+    }
+    out
+}
+
+/// SOA record data (RFC 1035 §3.3.13).
+@derive(Eq, Show)
+pub struct SoaData {
+    pub mname: Name,
+    pub rname: Name,
+    pub serial: u32,
+    pub refresh: u32,
+    pub retry: u32,
+    pub expire: u32,
+    pub minimum: u32,
+}
+
+/// SRV record data (RFC 2782).
+@derive(Eq, Show)
+pub struct SrvData {
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    pub target: Name,
+}
+
+/// CAA record data (RFC 8659).
+@derive(Eq, Show)
+pub struct CaaData {
+    /// 8-bit flags (`0x80` = Issuer Critical).
+    pub flags: u8,
+    /// ASCII property tag (1..=255 bytes, typically `"issue"`, `"issuewild"`, `"iodef"`).
+    pub tag: str,
+    /// Raw property value octets.
+    pub value: Vec<u8>,
+}
+
+/// Return `true` if the RFC 8659 Issuer Critical flag (`0x80`) is set.
+pub fn CaaData.is_critical(c: CaaData) -> bool {
+    (c.flags & 0x80u8) != 0u8
+}
+
+/// NAPTR record data (RFC 2915 / RFC 3403).
+@derive(Eq, Show)
+pub struct NaptrData {
+    pub order: u16,
+    pub preference: u16,
+    pub flags: Vec<u8>,
+    pub services: Vec<u8>,
+    pub regexp: Vec<u8>,
+    pub replacement: Name,
+}
+
+/// HINFO record data (RFC 1035 §3.3.2).
+@derive(Eq, Show)
+pub struct HinfoData {
+    pub cpu: Vec<u8>,
+    pub os: Vec<u8>,
+}
+
+/// SSHFP record data (RFC 4255).
+@derive(Eq, Show)
+pub struct SshfpData {
+    pub algorithm: u8,
+    pub fp_type: u8,
+    pub fingerprint: Vec<u8>,
+}
+
+/// TLSA record data (RFC 6698).
+@derive(Eq, Show)
+pub struct TlsaData {
+    pub cert_usage: u8,
+    pub selector: u8,
+    pub matching_type: u8,
+    pub cert_data: Vec<u8>,
+}
+
+// --- SVCB / HTTPS (RFC 9460) ---
+
+/// Registered SvcParamKey codes (RFC 9460 §14.3.2).
+@derive(Copy, Eq, Show)
+pub enum SvcParamKey {
+    /// `0` — `mandatory`
+    Mandatory,
+    /// `1` — `alpn`
+    Alpn,
+    /// `2` — `no-default-alpn`
+    NoDefaultAlpn,
+    /// `3` — `port`
+    Port,
+    /// `4` — `ipv4hint`
+    Ipv4Hint,
+    /// `5` — `ech`
+    Ech,
+    /// `6` — `ipv6hint`
+    Ipv6Hint,
+    /// Generic or unknown SvcParamKey `keyNNNNN`.
+    Unknown(u16),
+}
+
+/// Convert a 16-bit wire SvcParamKey into `SvcParamKey`.
+pub fn SvcParamKey.from_u16(k: u16) -> SvcParamKey {
+    match k {
+        0u16 => .Mandatory,
+        1u16 => .Alpn,
+        2u16 => .NoDefaultAlpn,
+        3u16 => .Port,
+        4u16 => .Ipv4Hint,
+        5u16 => .Ech,
+        6u16 => .Ipv6Hint,
+        other => .Unknown(other),
+    }
+}
+
+/// Convert a `SvcParamKey` into its 16-bit wire code.
+pub fn SvcParamKey.to_u16(k: SvcParamKey) -> u16 {
+    match k {
+        .Mandatory => 0u16,
+        .Alpn => 1u16,
+        .NoDefaultAlpn => 2u16,
+        .Port => 3u16,
+        .Ipv4Hint => 4u16,
+        .Ech => 5u16,
+        .Ipv6Hint => 6u16,
+        .Unknown(v) => v,
+    }
+}
+
+/// Format a `SvcParamKey` in RFC 9460 presentation format.
+pub fn SvcParamKey.to_str(k: SvcParamKey) -> str {
+    match k {
+        .Mandatory => "mandatory",
+        .Alpn => "alpn",
+        .NoDefaultAlpn => "no-default-alpn",
+        .Port => "port",
+        .Ipv4Hint => "ipv4hint",
+        .Ech => "ech",
+        .Ipv6Hint => "ipv6hint",
+        .Unknown(v) => "key${v}",
+    }
+}
+
+/// Parse an RFC 9460 SvcParamKey presentation name (or `keyNNNNN`).
+pub fn SvcParamKey.parse(s: str) -> Option<SvcParamKey> {
+    if s == "mandatory" { return .Some(.Mandatory) }
+    if s == "alpn" { return .Some(.Alpn) }
+    if s == "no-default-alpn" { return .Some(.NoDefaultAlpn) }
+    if s == "port" { return .Some(.Port) }
+    if s == "ipv4hint" { return .Some(.Ipv4Hint) }
+    if s == "ech" { return .Some(.Ech) }
+    if s == "ipv6hint" { return .Some(.Ipv6Hint) }
+    if s.starts_with("key") && s.len() > 3u64 {
+        let num_s: str = s[3u64..s.len()]
+        // Reject leading zeros on keyNNNNN per RFC 9460 §2.1 (except "0" itself, though key0 is mandatory).
+        if num_s.len() > 1u64 && num_s.byte(0u64) == 48u8 {
+            return .None
+        }
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(num_s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if parsed is .Some(v) && v < 65535u64 {
+            return .Some(SvcParamKey.from_u16(v.to_u16()))
+        }
+    }
+    .None
+}
+
+/// Numeric ordering for `SvcParamKey`.
+impl std.Ord for SvcParamKey {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let ua: u16 = a.to_u16()
+        let ub: u16 = b.to_u16()
+        if ua < ub { .Less } else if ua > ub { .Greater } else { .Equal }
+    }
+
+    fn unordered(_x: Self) -> bool { false }
+}
+
+/// Typed SvcParamValue payloads (RFC 9460).
+@derive(Eq, Show)
+pub enum SvcParamValue {
+    /// `mandatory` (`0`): strictly ascending list of required SvcParamKeys.
+    Mandatory(Vec<SvcParamKey>),
+    /// `alpn` (`1`): non-empty sequence of 1..=255-octet ALPN protocol IDs.
+    Alpn(Vec<Vec<u8>>),
+    /// `no-default-alpn` (`2`): empty flag parameter.
+    NoDefaultAlpn,
+    /// `port` (`3`): 16-bit target port number.
+    Port(u16),
+    /// `ipv4hint` (`4`): non-empty list of IPv4 address hints.
+    Ipv4Hint(Vec<Ipv4Addr>),
+    /// `ech` (`5`): opaque ECHConfigList octets.
+    Ech(Vec<u8>),
+    /// `ipv6hint` (`6`): non-empty list of IPv6 address hints.
+    Ipv6Hint(Vec<Ipv6Addr>),
+    /// Unrecognized or generic `keyNNNNN` raw wire value.
+    Unknown(Vec<u8>),
+}
+
+/// A single `SvcParamKey = SvcParamValue` entry inside an `SVCB` or `HTTPS` record.
+@derive(Eq, Show)
+pub struct SvcParam {
+    pub key: SvcParamKey,
+    pub value: SvcParamValue,
+}
+
+/// RFC 9460 `SVCB` / `HTTPS` record data.
+@derive(Eq, Show)
+pub struct SvcbData {
+    /// `0` = AliasMode, `1..=65535` = ServiceMode priority.
+    pub priority: u16,
+    /// Uncompressed target domain name (`"."` refers to owner name in ServiceMode).
+    pub target: Name,
+    /// SvcParams in strictly increasing key order.
+    pub params: Vec<SvcParam>,
+}
+
+// --- DNSSEC RDATA (RFC 4034 / RFC 5155) ---
+
+/// RFC 4034 §2 `DNSKEY` record data.
+@derive(Eq, Show)
+pub struct DnskeyData {
+    /// Flags (`256` = ZSK, `257` = KSK, bit 8 = REVOKE).
+    pub flags: u16,
+    /// Protocol field (MUST be `3` per RFC 4034 §2.1.2).
+    pub protocol: u8,
+    /// DNSSEC cryptographic algorithm number.
+    pub algorithm: u8,
+    /// Raw public key bytes.
+    pub public_key: Vec<u8>,
+}
+
+/// Return `true` if the Zone Key flag (RFC 4034 §2.1.1 bit 7, mask `0x0100`) is set.
+pub fn DnskeyData.is_zone_key(k: DnskeyData) -> bool {
+    (k.flags & 0x0100u16) != 0u16
+}
+
+/// Return `true` if the Secure Entry Point (SEP) flag (bit 15, mask `0x0001`) is set.
+pub fn DnskeyData.is_sep(k: DnskeyData) -> bool {
+    (k.flags & 0x0001u16) != 0u16
+}
+
+/// Return `true` if the RFC 5011 REVOKE flag (bit 8, mask `0x0080`) is set.
+pub fn DnskeyData.is_revoked(k: DnskeyData) -> bool {
+    (k.flags & 0x0080u16) != 0u16
+}
+
+/// Return `true` if this key is an active Key Signing Key (`Zone Key && SEP && !Revoked`, flags = 257).
+pub fn DnskeyData.is_ksk(k: DnskeyData) -> bool {
+    k.is_zone_key() && k.is_sep() && !k.is_revoked()
+}
+
+/// Compute the RFC 4034 Appendix B DNSSEC Key Tag checksum directly over raw DNSKEY RDATA bytes.
+pub fn calculate_key_tag_bytes(rdata: [u8]) -> u16 {
+    let ac: u32 = 0u32
+    for i in 0u64..rdata.len() {
+        let v: u32 = rdata[i].to_u32()
+        if (i & 1u64) != 0u64 {
+            ac += v
+        } else {
+            ac += v << 8u32
+        }
+    }
+    ac += (ac >> 16u32) & 0xFFFFu32
+    (ac & 0xFFFFu32).to_u16()
+}
+
+/// Compute the exact RFC 4034 Appendix B (including Appendix B.1 algorithm 1 special case) Key Tag.
+pub fn DnskeyData.key_tag(k: DnskeyData) -> u16 {
+    // RFC 4034 Appendix B.1: Algorithm 1 (RSA/MD5) takes the next-to-bottom two octets of the modulus.
+    if k.algorithm == 1u8 && k.public_key.len() >= 3u64 {
+        let n: u64 = k.public_key.len()
+        return (k.public_key[n - 3u64].to_u16() << 8u16) | k.public_key[n - 2u64].to_u16()
+    }
+    // Zero-allocation accumulation equivalent to `calculate_key_tag_bytes` over
+    // `[flags_hi, flags_lo, protocol, algorithm, public_key...]`.
+    let ac: u32 = k.flags.to_u32() + ((k.protocol.to_u32() << 8u32) | k.algorithm.to_u32())
+    let pk: [u8] = k.public_key.view_of()
+    for i in 0u64..pk.len() {
+        let v: u32 = pk[i].to_u32()
+        if (i & 1u64) != 0u64 {
+            ac += v
+        } else {
+            ac += v << 8u32
+        }
+    }
+    ac += (ac >> 16u32) & 0xFFFFu32
+    (ac & 0xFFFFu32).to_u16()
+}
+
+/// RFC 4034 §5 `DS` (Delegation Signer) record data.
+@derive(Eq, Show)
+pub struct DsData {
+    pub key_tag: u16,
+    pub algorithm: u8,
+    pub digest_type: u8,
+    pub digest: Vec<u8>,
+}
+
+/// RFC 4034 §3 `RRSIG` record data.
+@derive(Eq, Show)
+pub struct RrsigData {
+    pub type_covered: RecordType,
+    pub algorithm: u8,
+    pub labels: u8,
+    pub orig_ttl: u32,
+    pub expiration: u32,
+    pub inception: u32,
+    pub key_tag: u16,
+    pub signer_name: Name,
+    pub signature: Vec<u8>,
+}
+
+/// RFC 4034 §4 `NSEC` record data.
+@derive(Eq, Show)
+pub struct NsecData {
+    pub next_domain_name: Name,
+    pub types: Vec<RecordType>,
+}
+
+/// RFC 5155 §3.2 `NSEC3` record data.
+@derive(Eq, Show)
+pub struct Nsec3Data {
+    pub hash_algorithm: u8,
+    pub flags: u8,
+    pub iterations: u16,
+    pub salt: Vec<u8>,
+    pub next_hashed_owner_name: Vec<u8>,
+    pub types: Vec<RecordType>,
+}
+
+/// RFC 5155 §4.2 `NSEC3PARAM` record data.
+@derive(Eq, Show)
+pub struct Nsec3ParamData {
+    pub hash_algorithm: u8,
+    pub flags: u8,
+    pub iterations: u16,
+    pub salt: Vec<u8>,
+}
+
+/// Typed Resource Record RDATA union.
+@derive(Eq, Show)
+pub enum RData {
+    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+    Ns(Name),
+    Cname(Name),
+    Ptr(Name),
+    Mx(MxData),
+    Txt(TxtData),
+    Soa(SoaData),
+    Srv(SrvData),
+    Caa(CaaData),
+    Naptr(NaptrData),
+    Hinfo(HinfoData),
+    Sshfp(SshfpData),
+    Tlsa(TlsaData),
+    Svcb(SvcbData),
+    Https(SvcbData),
+    Opt(Vec<EdnsOption>),
+    Dnskey(DnskeyData),
+    Ds(DsData),
+    Rrsig(RrsigData),
+    Nsec(NsecData),
+    Nsec3(Nsec3Data),
+    Nsec3Param(Nsec3ParamData),
+    /// RFC 3597 lossless raw RDATA for any unknown or future RRtype.
+    Unknown { pub rtype: u16, pub data: Vec<u8> },
+}
+
+/// Return the `RecordType` corresponding to an `RData` variant.
+pub fn RData.record_type(rd: RData) -> RecordType {
+    match rd {
+        .A(_) => .A,
+        .Aaaa(_) => .Aaaa,
+        .Ns(_) => .Ns,
+        .Cname(_) => .Cname,
+        .Ptr(_) => .Ptr,
+        .Mx(_) => .Mx,
+        .Txt(_) => .Txt,
+        .Soa(_) => .Soa,
+        .Srv(_) => .Srv,
+        .Caa(_) => .Caa,
+        .Naptr(_) => .Naptr,
+        .Hinfo(_) => .Hinfo,
+        .Sshfp(_) => .Sshfp,
+        .Tlsa(_) => .Tlsa,
+        .Svcb(_) => .Svcb,
+        .Https(_) => .Https,
+        .Opt(_) => .Opt,
+        .Dnskey(_) => .Dnskey,
+        .Ds(_) => .Ds,
+        .Rrsig(_) => .Rrsig,
+        .Nsec(_) => .Nsec,
+        .Nsec3(_) => .Nsec3,
+        .Nsec3Param(_) => .Nsec3Param,
+        .Unknown { rtype, .. } => RecordType.from_u16(rtype),
+    }
+}
+
+// --- NSEC / NSEC3 Type Bit Maps (RFC 4034 §4.1.2) ---
+
+/// Encode a set of `RecordType` values into canonical RFC 4034 §4.1.2 Type Bit Maps.
+/// Automatically sorts by 16-bit type code, deduplicates, groups by 256-type window,
+/// and omits trailing zero octets.
+pub fn encode_type_bitmaps(types: [RecordType], mut out: std.bytes.Bytes) {
+    if types.len() == 0u64 {
+        return
+    }
+    let codes: Vec<u16> = Vec.with_capacity<u16>(types.len())
+    for i in 0u64..types.len() {
+        codes.push(types[i].to_u16())
+    }
+    codes.sort()
+
+    let idx: u64 = 0u64
+    let n: u64 = codes.len()
+    while idx < n {
+        let win: u8 = (codes[idx] >> 8u16).to_u8()
+        let bitmap: [u8; 32] = [0u8; 32]
+        let max_byte: u64 = 0u64
+        while idx < n && (codes[idx] >> 8u16).to_u8() == win {
+            let low: u8 = (codes[idx] & 0xFFu16).to_u8()
+            let byte_pos: u64 = (low >> 3u8).to_u64()
+            let bit_mask: u8 = 0x80u8 >> (low & 7u8)
+            bitmap[byte_pos] = bitmap[byte_pos] | bit_mask
+            if byte_pos > max_byte {
+                max_byte = byte_pos
+            }
+            idx += 1u64
+        }
+        let bm_len: u64 = max_byte + 1u64
+        out.push_byte(win)
+        out.push_byte(bm_len.to_u8())
+        for b in 0u64..bm_len {
+            out.push_byte(bitmap[b])
+        }
+    }
+}
+
+/// Decode RFC 4034 §4.1.2 Type Bit Maps into a sorted `Vec<RecordType>`.
+/// Enforces strictly increasing window numbers, `1..=32` bitmap lengths, and non-zero trailing octets.
+pub fn decode_type_bitmaps(data: [u8], base_offset: u64) -> Vec<RecordType> fails { DnsError } {
+    let out: Vec<RecordType> = Vec.new<RecordType>()
+    let pos: u64 = 0u64
+    let dlen: u64 = data.len()
+    let has_prev: bool = false
+    let prev_win: u8 = 0u8
+
+    while pos < dlen {
+        if pos + 2u64 > dlen {
+            fail .InvalidNsecBitmap { at: base_offset + pos }
+        }
+        let win: u8 = data[pos]
+        let bm_len: u64 = data[pos + 1u64].to_u64()
+        if has_prev && win <= prev_win {
+            fail .InvalidNsecBitmap { at: base_offset + pos }
+        }
+        if bm_len == 0u64 || bm_len > 32u64 {
+            fail .InvalidNsecBitmap { at: base_offset + pos + 1u64 }
+        }
+        if pos + 2u64 + bm_len > dlen {
+            fail .InvalidNsecBitmap { at: base_offset + pos }
+        }
+        // RFC 4034 §4.1.2: trailing zero octets MUST be omitted.
+        if data[pos + 2u64 + bm_len - 1u64] == 0u8 {
+            fail .InvalidNsecBitmap { at: base_offset + pos + 2u64 + bm_len - 1u64 }
+        }
+
+        for bi in 0u64..bm_len {
+            let octet: u8 = data[pos + 2u64 + bi]
+            if octet != 0u8 {
+                for bit in 0u64..8u64 {
+                    let mask: u8 = 0x80u8 >> bit.to_u8()
+                    if (octet & mask) != 0u8 {
+                        let low: u16 = (bi * 8u64 + bit).to_u16()
+                        let rr_code: u16 = (win.to_u16() << 8u16) | low
+                        out.push(RecordType.from_u16(rr_code))
+                    }
+                }
+            }
+        }
+        has_prev = true
+        prev_win = win
+        pos += 2u64 + bm_len
+    }
+    out
+}
+
+// --- Character-String Helpers ---
+
+/// Write an RFC 1035 `<character-string>` (1-byte length prefix + 0..=255 bytes).
+priv fn push_char_string(bytes: [u8], mut out: std.bytes.Bytes) -> () fails { DnsError } {
+    if bytes.len() > 255u64 {
+        fail .InvalidCharacterString { at: out.len() }
+    }
+    out.push_byte(bytes.len().to_u8())
+    out.push_bytes(bytes)
+}
+
+/// Read an RFC 1035 `<character-string>` from `packet[pos..limit]`, returning `(bytes, next_pos)`.
+priv fn read_char_string(packet: [u8], pos: u64, limit: u64) -> (Vec<u8>, u64) fails { DnsError } {
+    if pos >= limit {
+        fail .InvalidCharacterString { at: pos }
+    }
+    let slen: u64 = packet[pos].to_u64()
+    if pos + 1u64 + slen > limit {
+        fail .InvalidCharacterString { at: pos }
+    }
+    let v: Vec<u8> = packet[pos + 1u64..pos + 1u64 + slen].to_vec()
+    (v, pos + 1u64 + slen)
+}
+
+/// Decode an uncompressed RFC 1035 domain name strictly within `data[start..limit]`
+/// (rejecting any compression pointer `0xC0`, as required by RFC 9460 §2.2 for SVCB/HTTPS TargetName).
+pub fn decode_name_uncompressed_in(data: [u8], start: u64, limit: u64) -> (Name, u64) fails { DnsError } {
+    let labels: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let wire_len: u64 = 0u64
+    let cur: u64 = start
+
+    loop {
+        if cur >= limit {
+            fail .Truncated { at: cur, needed: 1u64 }
+        }
+        let len_byte: u8 = data[cur]
+        let tag: u8 = len_byte & 0xC0u8
+        if len_byte == 0u8 {
+            wire_len += 1u64
+            if wire_len > DNS_MAX_NAME_LEN {
+                fail .NameTooLong { len: wire_len }
+            }
+            return (Name.from_labels(move labels)?, cur + 1u64)
+        }
+        if tag != 0u8 {
+            fail .InvalidLabelType { at: cur, bits: tag }
+        }
+        let lbl_len: u64 = len_byte.to_u64()
+        if lbl_len > DNS_MAX_LABEL_LEN {
+            fail .LabelTooLong { len: lbl_len }
+        }
+        if cur + 1u64 + lbl_len > limit {
+            fail .Truncated { at: cur + 1u64, needed: cur + 1u64 + lbl_len - limit }
+        }
+        wire_len += 1u64 + lbl_len
+        if wire_len + 1u64 > DNS_MAX_NAME_LEN {
+            fail .NameTooLong { len: wire_len + 1u64 }
+        }
+        labels.push(data[cur + 1u64..cur + 1u64 + lbl_len].to_vec())
+        cur += 1u64 + lbl_len
+    }
+}
+
+// --- SVCB / HTTPS Wire Codec (RFC 9460 §2.2) ---
+
+/// Encode `SvcbData` (used for both `SVCB` and `HTTPS`) without compressing TargetName.
+/// Sorts `SvcParam`s by ascending numeric key and validates strict uniqueness and RFC 9460 formats.
+pub fn encode_svcb_data(svcb: SvcbData, mut out: std.bytes.Bytes) -> () fails { DnsError } {
+    out.push_u16_be(svcb.priority)
+    push_name_uncompressed(svcb.target, mut out, false)
+
+    // Collect indices sorted by numeric key so encoding is always strictly ascending.
+    let n: u64 = svcb.params.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        let ka: u16 = svcb.params[a].key.to_u16()
+        let kb: u16 = svcb.params[b].key.to_u16()
+        if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+    }
+
+    let has_prev: bool = false
+    let prev_key: u16 = 0u16
+    for idx in 0u64..n {
+        let p: view SvcParam = svcb.params[order[idx]]
+        let key_u16: u16 = p.key.to_u16()
+        if has_prev && key_u16 == prev_key {
+            fail .DuplicateSvcParam { key: key_u16 }
+        }
+        has_prev = true
+        prev_key = key_u16
+
+        let val_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        match p.value {
+            .Mandatory(keys) => {
+                if keys.is_empty() {
+                    fail .InvalidSvcParam { at: out.len() }
+                }
+                let sorted_k: Vec<u16> = Vec.with_capacity<u16>(keys.len())
+                for j in 0u64..keys.len() {
+                    let ku: u16 = keys[j].to_u16()
+                    if ku == 0u16 {
+                        fail .InvalidSvcParam { at: out.len() }
+                    }
+                    sorted_k.push(ku)
+                }
+                sorted_k.sort()
+                for j in 0u64..sorted_k.len() {
+                    if j > 0u64 && sorted_k[j] == sorted_k[j - 1u64] {
+                        fail .InvalidSvcParam { at: out.len() }
+                    }
+                    // Verify mandatory key exists in svcb.params
+                    let found: bool = for m in 0u64..n {
+                        if svcb.params[m].key.to_u16() == sorted_k[j] {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !found {
+                        fail .InvalidSvcParam { at: out.len() }
+                    }
+                    val_buf.push_u16_be(sorted_k[j])
+                }
+            },
+            .Alpn(ids) => {
+                if ids.is_empty() {
+                    fail .InvalidSvcParam { at: out.len() }
+                }
+                for j in 0u64..ids.len() {
+                    let alpn: [u8] = ids[j].view_of()
+                    if alpn.len() == 0u64 || alpn.len() > 255u64 {
+                        fail .InvalidSvcParam { at: out.len() }
+                    }
+                    val_buf.push_byte(alpn.len().to_u8())
+                    val_buf.push_bytes(alpn)
+                }
+            },
+            .NoDefaultAlpn => {},
+            .Port(port) => {
+                val_buf.push_u16_be(port)
+            },
+            .Ipv4Hint(ips) => {
+                if ips.is_empty() {
+                    fail .InvalidSvcParam { at: out.len() }
+                }
+                for j in 0u64..ips.len() {
+                    val_buf.push_bytes(ips[j].octets)
+                }
+            },
+            .Ech(cfg) => {
+                if cfg.is_empty() {
+                    fail .InvalidSvcParam { at: out.len() }
+                }
+                val_buf.push_bytes(cfg.view_of())
+            },
+            .Ipv6Hint(ips) => {
+                if ips.is_empty() {
+                    fail .InvalidSvcParam { at: out.len() }
+                }
+                for j in 0u64..ips.len() {
+                    val_buf.push_bytes(ips[j].octets)
+                }
+            },
+            .Unknown(raw) => {
+                val_buf.push_bytes(raw.view_of())
+            },
+        }
+        if val_buf.len() > 65535u64 {
+            fail .RdataTooLong { len: val_buf.len() }
+        }
+        out.push_u16_be(key_u16)
+        out.push_u16_be(val_buf.len().to_u16())
+        out.push_bytes(val_buf.view_of())
+    }
+}
+
+/// Decode `SvcbData` from `packet[start..end]` enforcing RFC 9460 §2.2 invariants:
+/// uncompressed TargetName, strictly increasing SvcParamKeys, exact value formats,
+/// and mandatory self-consistency.
+pub fn decode_svcb_data(packet: [u8], start: u64, end: u64) -> SvcbData fails { DnsError } {
+    if start + 3u64 > end {
+        fail .InvalidRdataLength { expected: 3u64, found: end - start }
+    }
+    let priority: u16 = std.bytes.load_u16_be(packet, start)
+    let tgt_pair: (Name, u64) = decode_name_uncompressed_in(packet, start + 2u64, end)?
+    let target: Name = tgt_pair.0
+    let pos: u64 = tgt_pair.1
+
+    let params: Vec<SvcParam> = Vec.new<SvcParam>()
+    let has_prev: bool = false
+    let prev_key: u16 = 0u16
+
+    while pos < end {
+        if pos + 4u64 > end {
+            fail .InvalidSvcParam { at: pos }
+        }
+        let key_u16: u16 = std.bytes.load_u16_be(packet, pos)
+        let val_len: u64 = std.bytes.load_u16_be(packet, pos + 2u64).to_u64()
+        let vstart: u64 = pos + 4u64
+        let vend: u64 = vstart + val_len
+        if vend > end {
+            fail .InvalidSvcParam { at: pos }
+        }
+        if has_prev {
+            if key_u16 == prev_key {
+                fail .DuplicateSvcParam { key: key_u16 }
+            }
+            if key_u16 < prev_key {
+                fail .SvcParamsOutOfOrder { at: pos }
+            }
+        }
+        has_prev = true
+        prev_key = key_u16
+
+        let key: SvcParamKey = SvcParamKey.from_u16(key_u16)
+        let vslice: [u8] = packet[vstart..vend]
+        let value: SvcParamValue = match key {
+            .Mandatory => {
+                if val_len == 0u64 || (val_len % 2u64) != 0u64 {
+                    fail .InvalidSvcParam { at: vstart }
+                }
+                let mkeys: Vec<SvcParamKey> = Vec.with_capacity<SvcParamKey>(val_len / 2u64)
+                let mpos: u64 = 0u64
+                let prev_m: u16 = 0u16
+                let has_pm: bool = false
+                while mpos < val_len {
+                    let mk: u16 = std.bytes.load_u16_be(vslice, mpos)
+                    if mk == 0u16 {
+                        fail .InvalidSvcParam { at: vstart + mpos }
+                    }
+                    if has_pm && mk <= prev_m {
+                        fail .InvalidSvcParam { at: vstart + mpos }
+                    }
+                    has_pm = true
+                    prev_m = mk
+                    mkeys.push(SvcParamKey.from_u16(mk))
+                    mpos += 2u64
+                }
+                .Mandatory(mkeys)
+            },
+            .Alpn => {
+                if val_len == 0u64 {
+                    fail .InvalidSvcParam { at: vstart }
+                }
+                let alpns: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+                let apos: u64 = 0u64
+                while apos < val_len {
+                    let alen: u64 = vslice[apos].to_u64()
+                    if alen == 0u64 || apos + 1u64 + alen > val_len {
+                        fail .InvalidSvcParam { at: vstart + apos }
+                    }
+                    alpns.push(vslice[apos + 1u64..apos + 1u64 + alen].to_vec())
+                    apos += 1u64 + alen
+                }
+                .Alpn(alpns)
+            },
+            .NoDefaultAlpn => {
+                if val_len != 0u64 {
+                    fail .InvalidSvcParam { at: vstart }
+                }
+                .NoDefaultAlpn
+            },
+            .Port => {
+                if val_len != 2u64 {
+                    fail .InvalidSvcParam { at: vstart }
+                }
+                .Port(std.bytes.load_u16_be(vslice, 0u64))
+            },
+            .Ipv4Hint => {
+                if val_len == 0u64 || (val_len % 4u64) != 0u64 {
+                    fail .InvalidSvcParam { at: vstart }
+                }
+                let ips: Vec<Ipv4Addr> = Vec.with_capacity<Ipv4Addr>(val_len / 4u64)
+                let ipos: u64 = 0u64
+                while ipos < val_len {
+                    ips.push(Ipv4Addr.from_slice(vslice[ipos..ipos + 4u64])?)
+                    ipos += 4u64
+                }
+                .Ipv4Hint(ips)
+            },
+            .Ech => {
+                if val_len == 0u64 {
+                    fail .InvalidSvcParam { at: vstart }
+                }
+                .Ech(vslice.to_vec())
+            },
+            .Ipv6Hint => {
+                if val_len == 0u64 || (val_len % 16u64) != 0u64 {
+                    fail .InvalidSvcParam { at: vstart }
+                }
+                let ips: Vec<Ipv6Addr> = Vec.with_capacity<Ipv6Addr>(val_len / 16u64)
+                let ipos: u64 = 0u64
+                while ipos < val_len {
+                    ips.push(Ipv6Addr.from_slice(vslice[ipos..ipos + 16u64])?)
+                    ipos += 16u64
+                }
+                .Ipv6Hint(ips)
+            },
+            .Unknown(_) => .Unknown(vslice.to_vec()),
+        }
+        params.push(SvcParam { key, value })
+        pos = vend
+    }
+
+    // RFC 9460 §8: every key listed in `mandatory` must be present in the record.
+    for i in 0u64..params.len() {
+        if params[i].value is .Mandatory(mkeys) {
+            for j in 0u64..mkeys.len() {
+                let target_k: u16 = mkeys[j].to_u16()
+                let present: bool = for p in 0u64..params.len() {
+                    if params[p].key.to_u16() == target_k {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !present {
+                    fail .InvalidSvcParam { at: start }
+                }
+            }
+        }
+    }
+
+    SvcbData { priority, target, params }
+}
+
+// --- Full RDATA Wire Encoder & Decoder ---
+
+/// Encode an `RData` value into `out` at the current message offset, respecting RFC 3597 §4
+/// (only well-known RFC 1035 types compress embedded names when `compress == true`).
+pub fn encode_rdata(
+    rdata: RData,
+    mut out: std.bytes.Bytes,
+    mut comp: NameCompressor,
+    compress: bool,
+) -> () fails { DnsError } {
+    let name_mode: NameWireMode = if compress { .Compressed } else { .Uncompressed }
+    match rdata {
+        .A(ip) => {
+            out.push_bytes(ip.octets)
+        },
+        .Aaaa(ip) => {
+            out.push_bytes(ip.octets)
+        },
+        .Ns(name) => {
+            encode_name_into(name, mut out, mut comp, name_mode)?
+        },
+        .Cname(name) => {
+            encode_name_into(name, mut out, mut comp, name_mode)?
+        },
+        .Ptr(name) => {
+            encode_name_into(name, mut out, mut comp, name_mode)?
+        },
+        .Mx(mx) => {
+            out.push_u16_be(mx.preference)
+            encode_name_into(mx.exchange, mut out, mut comp, name_mode)?
+        },
+        .Txt(txt) => {
+            if txt.strings.is_empty() {
+                out.push_byte(0u8)
+            } else {
+                for i in 0u64..txt.strings.len() {
+                    push_char_string(txt.strings[i].view_of(), mut out)?
+                }
+            }
+        },
+        .Soa(soa) => {
+            encode_name_into(soa.mname, mut out, mut comp, name_mode)?
+            encode_name_into(soa.rname, mut out, mut comp, name_mode)?
+            out.push_u32_be(soa.serial)
+            out.push_u32_be(soa.refresh)
+            out.push_u32_be(soa.retry)
+            out.push_u32_be(soa.expire)
+            out.push_u32_be(soa.minimum)
+        },
+        .Srv(srv) => {
+            // RFC 2782 / RFC 3597: SRV Target MUST NOT be compressed.
+            out.push_u16_be(srv.priority)
+            out.push_u16_be(srv.weight)
+            out.push_u16_be(srv.port)
+            encode_name_into(srv.target, mut out, mut comp, .Uncompressed)?
+        },
+        .Caa(caa) => {
+            if caa.tag.is_empty() || caa.tag.len() > 255u64 {
+                fail .InvalidCharacterString { at: out.len() }
+            }
+            out.push_byte(caa.flags)
+            out.push_byte(caa.tag.len().to_u8())
+            out.push_str(caa.tag)
+            out.push_bytes(caa.value.view_of())
+        },
+        .Naptr(naptr) => {
+            // RFC 3403 §4.1 / RFC 3597: NAPTR Replacement MUST NOT be compressed.
+            out.push_u16_be(naptr.order)
+            out.push_u16_be(naptr.preference)
+            push_char_string(naptr.flags.view_of(), mut out)?
+            push_char_string(naptr.services.view_of(), mut out)?
+            push_char_string(naptr.regexp.view_of(), mut out)?
+            encode_name_into(naptr.replacement, mut out, mut comp, .Uncompressed)?
+        },
+        .Hinfo(hinfo) => {
+            push_char_string(hinfo.cpu.view_of(), mut out)?
+            push_char_string(hinfo.os.view_of(), mut out)?
+        },
+        .Sshfp(sshfp) => {
+            out.push_byte(sshfp.algorithm)
+            out.push_byte(sshfp.fp_type)
+            out.push_bytes(sshfp.fingerprint.view_of())
+        },
+        .Tlsa(tlsa) => {
+            out.push_byte(tlsa.cert_usage)
+            out.push_byte(tlsa.selector)
+            out.push_byte(tlsa.matching_type)
+            out.push_bytes(tlsa.cert_data.view_of())
+        },
+        .Svcb(svcb) => {
+            encode_svcb_data(svcb, mut out)?
+        },
+        .Https(https) => {
+            encode_svcb_data(https, mut out)?
+        },
+        .Opt(opts) => {
+            encode_edns_options(opts.view_of(), mut out)?
+        },
+        .Dnskey(dk) => {
+            if dk.protocol != 3u8 {
+                fail .InvalidDnskeyProtocol { protocol: dk.protocol }
+            }
+            out.push_u16_be(dk.flags)
+            out.push_byte(dk.protocol)
+            out.push_byte(dk.algorithm)
+            out.push_bytes(dk.public_key.view_of())
+        },
+        .Ds(ds) => {
+            out.push_u16_be(ds.key_tag)
+            out.push_byte(ds.algorithm)
+            out.push_byte(ds.digest_type)
+            out.push_bytes(ds.digest.view_of())
+        },
+        .Rrsig(sig) => {
+            // RFC 4034 §3.1.7: Signer's Name MUST NOT be compressed.
+            out.push_u16_be(sig.type_covered.to_u16())
+            out.push_byte(sig.algorithm)
+            out.push_byte(sig.labels)
+            out.push_u32_be(sig.orig_ttl)
+            out.push_u32_be(sig.expiration)
+            out.push_u32_be(sig.inception)
+            out.push_u16_be(sig.key_tag)
+            encode_name_into(sig.signer_name, mut out, mut comp, .Uncompressed)?
+            out.push_bytes(sig.signature.view_of())
+        },
+        .Nsec(nsec) => {
+            // RFC 4034 §4.1.1: Next Domain Name MUST NOT be compressed.
+            encode_name_into(nsec.next_domain_name, mut out, mut comp, .Uncompressed)?
+            encode_type_bitmaps(nsec.types.view_of(), mut out)
+        },
+        .Nsec3(n3) => {
+            if n3.salt.len() > 255u64 || n3.next_hashed_owner_name.len() > 255u64 {
+                fail .InvalidCharacterString { at: out.len() }
+            }
+            out.push_byte(n3.hash_algorithm)
+            out.push_byte(n3.flags)
+            out.push_u16_be(n3.iterations)
+            out.push_byte(n3.salt.len().to_u8())
+            out.push_bytes(n3.salt.view_of())
+            out.push_byte(n3.next_hashed_owner_name.len().to_u8())
+            out.push_bytes(n3.next_hashed_owner_name.view_of())
+            encode_type_bitmaps(n3.types.view_of(), mut out)
+        },
+        .Nsec3Param(p) => {
+            if p.salt.len() > 255u64 {
+                fail .InvalidCharacterString { at: out.len() }
+            }
+            out.push_byte(p.hash_algorithm)
+            out.push_byte(p.flags)
+            out.push_u16_be(p.iterations)
+            out.push_byte(p.salt.len().to_u8())
+            out.push_bytes(p.salt.view_of())
+        },
+        .Unknown { data, .. } => {
+            out.push_bytes(data.view_of())
+        },
+    }
+}
+
+/// Decode an `RData` of type `rtype` from `packet[start..start + rdlen]`, enforcing exact RDLEN consumption.
+pub fn decode_rdata(
+    packet: [u8],
+    rtype: RecordType,
+    start: u64,
+    rdlen: u64,
+) -> RData fails { DnsError } {
+    let end: u64 = start + rdlen
+    if end > packet.len() {
+        fail .Truncated { at: packet.len(), needed: end - packet.len() }
+    }
+    let slice: [u8] = packet[start..end]
+
+    match rtype {
+        .A => {
+            if rdlen != 4u64 {
+                fail .InvalidRdataLength { expected: 4u64, found: rdlen }
+            }
+            .A(Ipv4Addr.from_slice(slice)?)
+        },
+        .Aaaa => {
+            if rdlen != 16u64 {
+                fail .InvalidRdataLength { expected: 16u64, found: rdlen }
+            }
+            .Aaaa(Ipv6Addr.from_slice(slice)?)
+        },
+        .Ns => {
+            let p: (Name, u64) = decode_name_at(packet, start)?
+            if p.1 != end {
+                fail .InvalidRdataLength { expected: p.1 - start, found: rdlen }
+            }
+            .Ns(p.0)
+        },
+        .Cname => {
+            let p: (Name, u64) = decode_name_at(packet, start)?
+            if p.1 != end {
+                fail .InvalidRdataLength { expected: p.1 - start, found: rdlen }
+            }
+            .Cname(p.0)
+        },
+        .Ptr => {
+            let p: (Name, u64) = decode_name_at(packet, start)?
+            if p.1 != end {
+                fail .InvalidRdataLength { expected: p.1 - start, found: rdlen }
+            }
+            .Ptr(p.0)
+        },
+        .Mx => {
+            if rdlen < 3u64 {
+                fail .InvalidRdataLength { expected: 3u64, found: rdlen }
+            }
+            let preference: u16 = std.bytes.load_u16_be(packet, start)
+            let p: (Name, u64) = decode_name_at(packet, start + 2u64)?
+            if p.1 != end {
+                fail .InvalidRdataLength { expected: p.1 - start, found: rdlen }
+            }
+            .Mx(MxData { preference, exchange: p.0 })
+        },
+        .Txt => {
+            if rdlen == 0u64 {
+                fail .InvalidRdataLength { expected: 1u64, found: 0u64 }
+            }
+            let strings: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+            let cur: u64 = start
+            while cur < end {
+                let cs: (Vec<u8>, u64) = read_char_string(packet, cur, end)?
+                strings.push(cs.0)
+                cur = cs.1
+            }
+            .Txt(TxtData { strings })
+        },
+        .Soa => {
+            let mp: (Name, u64) = decode_name_at(packet, start)?
+            if mp.1 >= end {
+                fail .InvalidRdataLength { expected: 22u64, found: rdlen }
+            }
+            let rp: (Name, u64) = decode_name_at(packet, mp.1)?
+            if rp.1 + 20u64 != end {
+                fail .InvalidRdataLength { expected: (rp.1 - start) + 20u64, found: rdlen }
+            }
+            let serial: u32 = std.bytes.load_u32_be(packet, rp.1)
+            let refresh: u32 = std.bytes.load_u32_be(packet, rp.1 + 4u64)
+            let retry: u32 = std.bytes.load_u32_be(packet, rp.1 + 8u64)
+            let expire: u32 = std.bytes.load_u32_be(packet, rp.1 + 12u64)
+            let minimum: u32 = std.bytes.load_u32_be(packet, rp.1 + 16u64)
+            .Soa(SoaData { mname: mp.0, rname: rp.0, serial, refresh, retry, expire, minimum })
+        },
+        .Srv => {
+            if rdlen < 7u64 {
+                fail .InvalidRdataLength { expected: 7u64, found: rdlen }
+            }
+            let priority: u16 = std.bytes.load_u16_be(packet, start)
+            let weight: u16 = std.bytes.load_u16_be(packet, start + 2u64)
+            let port: u16 = std.bytes.load_u16_be(packet, start + 4u64)
+            let tp: (Name, u64) = decode_name_at(packet, start + 6u64)?
+            if tp.1 != end {
+                fail .InvalidRdataLength { expected: tp.1 - start, found: rdlen }
+            }
+            .Srv(SrvData { priority, weight, port, target: tp.0 })
+        },
+        .Caa => {
+            if rdlen < 2u64 {
+                fail .InvalidRdataLength { expected: 2u64, found: rdlen }
+            }
+            let flags: u8 = packet[start]
+            let tag_len: u64 = packet[start + 1u64].to_u64()
+            if tag_len == 0u64 || start + 2u64 + tag_len > end {
+                fail .InvalidCharacterString { at: start + 1u64 }
+            }
+            let tag_slice: [u8] = packet[start + 2u64..start + 2u64 + tag_len]
+            let tag: str = try {
+                std.text.from_utf8_slice(tag_slice)?
+            } catch {
+                std.Malformed { at } => fail .InvalidUtf8 { at: start + 2u64 + at }
+            }
+            let value: Vec<u8> = packet[start + 2u64 + tag_len..end].to_vec()
+            .Caa(CaaData { flags, tag, value })
+        },
+        .Naptr => {
+            if rdlen < 8u64 {
+                fail .InvalidRdataLength { expected: 8u64, found: rdlen }
+            }
+            let order: u16 = std.bytes.load_u16_be(packet, start)
+            let preference: u16 = std.bytes.load_u16_be(packet, start + 2u64)
+            let fp: (Vec<u8>, u64) = read_char_string(packet, start + 4u64, end)?
+            let sp: (Vec<u8>, u64) = read_char_string(packet, fp.1, end)?
+            let rp: (Vec<u8>, u64) = read_char_string(packet, sp.1, end)?
+            let np: (Name, u64) = decode_name_at(packet, rp.1)?
+            if np.1 != end {
+                fail .InvalidRdataLength { expected: np.1 - start, found: rdlen }
+            }
+            .Naptr(NaptrData {
+                order,
+                preference,
+                flags: fp.0,
+                services: sp.0,
+                regexp: rp.0,
+                replacement: np.0,
+            })
+        },
+        .Hinfo => {
+            let cp: (Vec<u8>, u64) = read_char_string(packet, start, end)?
+            let op: (Vec<u8>, u64) = read_char_string(packet, cp.1, end)?
+            if op.1 != end {
+                fail .InvalidRdataLength { expected: op.1 - start, found: rdlen }
+            }
+            .Hinfo(HinfoData { cpu: cp.0, os: op.0 })
+        },
+        .Sshfp => {
+            if rdlen < 2u64 {
+                fail .InvalidRdataLength { expected: 2u64, found: rdlen }
+            }
+            let algorithm: u8 = packet[start]
+            let fp_type: u8 = packet[start + 1u64]
+            let fingerprint: Vec<u8> = packet[start + 2u64..end].to_vec()
+            .Sshfp(SshfpData { algorithm, fp_type, fingerprint })
+        },
+        .Tlsa => {
+            if rdlen < 3u64 {
+                fail .InvalidRdataLength { expected: 3u64, found: rdlen }
+            }
+            let cert_usage: u8 = packet[start]
+            let selector: u8 = packet[start + 1u64]
+            let matching_type: u8 = packet[start + 2u64]
+            let cert_data: Vec<u8> = packet[start + 3u64..end].to_vec()
+            .Tlsa(TlsaData { cert_usage, selector, matching_type, cert_data })
+        },
+        .Svcb => .Svcb(decode_svcb_data(packet, start, end)?),
+        .Https => .Https(decode_svcb_data(packet, start, end)?),
+        .Opt => .Opt(decode_edns_options(slice, start)?),
+        .Dnskey => {
+            if rdlen < 4u64 {
+                fail .InvalidRdataLength { expected: 4u64, found: rdlen }
+            }
+            let flags: u16 = std.bytes.load_u16_be(packet, start)
+            let protocol: u8 = packet[start + 2u64]
+            if protocol != 3u8 {
+                fail .InvalidDnskeyProtocol { protocol }
+            }
+            let algorithm: u8 = packet[start + 3u64]
+            let public_key: Vec<u8> = packet[start + 4u64..end].to_vec()
+            .Dnskey(DnskeyData { flags, protocol, algorithm, public_key })
+        },
+        .Ds => {
+            if rdlen < 4u64 {
+                fail .InvalidRdataLength { expected: 4u64, found: rdlen }
+            }
+            let key_tag: u16 = std.bytes.load_u16_be(packet, start)
+            let algorithm: u8 = packet[start + 2u64]
+            let digest_type: u8 = packet[start + 3u64]
+            let digest: Vec<u8> = packet[start + 4u64..end].to_vec()
+            .Ds(DsData { key_tag, algorithm, digest_type, digest })
+        },
+        .Rrsig => {
+            if rdlen < 19u64 {
+                fail .InvalidRdataLength { expected: 19u64, found: rdlen }
+            }
+            let type_covered: RecordType = RecordType.from_u16(std.bytes.load_u16_be(packet, start))
+            let algorithm: u8 = packet[start + 2u64]
+            let labels: u8 = packet[start + 3u64]
+            let orig_ttl: u32 = std.bytes.load_u32_be(packet, start + 4u64)
+            let expiration: u32 = std.bytes.load_u32_be(packet, start + 8u64)
+            let inception: u32 = std.bytes.load_u32_be(packet, start + 12u64)
+            let key_tag: u16 = std.bytes.load_u16_be(packet, start + 16u64)
+            let sp: (Name, u64) = decode_name_uncompressed_in(packet, start + 18u64, end)?
+            let signature: Vec<u8> = packet[sp.1..end].to_vec()
+            .Rrsig(RrsigData {
+                type_covered,
+                algorithm,
+                labels,
+                orig_ttl,
+                expiration,
+                inception,
+                key_tag,
+                signer_name: sp.0,
+                signature,
+            })
+        },
+        .Nsec => {
+            let np: (Name, u64) = decode_name_uncompressed_in(packet, start, end)?
+            let types: Vec<RecordType> = decode_type_bitmaps(packet[np.1..end], np.1)?
+            .Nsec(NsecData { next_domain_name: np.0, types })
+        },
+        .Nsec3 => {
+            if rdlen < 6u64 {
+                fail .InvalidRdataLength { expected: 6u64, found: rdlen }
+            }
+            let hash_algorithm: u8 = packet[start]
+            let flags: u8 = packet[start + 1u64]
+            let iterations: u16 = std.bytes.load_u16_be(packet, start + 2u64)
+            let salt_len: u64 = packet[start + 4u64].to_u64()
+            let after_salt: u64 = start + 5u64 + salt_len
+            if after_salt >= end {
+                fail .InvalidRdataLength { expected: (after_salt - start) + 1u64, found: rdlen }
+            }
+            let salt: Vec<u8> = packet[start + 5u64..after_salt].to_vec()
+            let hash_len: u64 = packet[after_salt].to_u64()
+            let after_hash: u64 = after_salt + 1u64 + hash_len
+            if after_hash > end {
+                fail .InvalidRdataLength { expected: after_hash - start, found: rdlen }
+            }
+            let next_hashed_owner_name: Vec<u8> = packet[after_salt + 1u64..after_hash].to_vec()
+            let types: Vec<RecordType> = decode_type_bitmaps(packet[after_hash..end], after_hash)?
+            .Nsec3(Nsec3Data { hash_algorithm, flags, iterations, salt, next_hashed_owner_name, types })
+        },
+        .Nsec3Param => {
+            if rdlen < 5u64 {
+                fail .InvalidRdataLength { expected: 5u64, found: rdlen }
+            }
+            let hash_algorithm: u8 = packet[start]
+            let flags: u8 = packet[start + 1u64]
+            let iterations: u16 = std.bytes.load_u16_be(packet, start + 2u64)
+            let salt_len: u64 = packet[start + 4u64].to_u64()
+            if start + 5u64 + salt_len != end {
+                fail .InvalidRdataLength { expected: 5u64 + salt_len, found: rdlen }
+            }
+            let salt: Vec<u8> = packet[start + 5u64..end].to_vec()
+            .Nsec3Param(Nsec3ParamData { hash_algorithm, flags, iterations, salt })
+        },
+        _ => .Unknown { rtype: rtype.to_u16(), data: slice.to_vec() },
+    }
+}

@@ -1,0 +1,585 @@
+/// Comprehensive wire-format tests: 12-byte headers, RFC 1035 domain names & RFC 4034 §6.1
+/// canonical ordering, chained compression, NXDOMAIN+SOA, EDNS0 options (ECS/Cookie/NSID/Padding/EDE),
+/// all classic RDATA types, RFC 3597 non-compression guarantees, TCP framing, DoH RFC 8484,
+/// and anti-DoS malicious packet rejection.
+namespace dns_wire
+
+test "header: encode/decode all flags, opcodes, and extended 12-bit rcodes" {
+    let h: Header = Header {
+        id: 0xABCDu16,
+        qr: .Response,
+        opcode: .Notify,
+        aa: true,
+        tc: true,
+        rd: true,
+        ra: true,
+        z: false,
+        ad: true,
+        cd: true,
+        rcode: .NxDomain,
+        qdcount: 1u16,
+        ancount: 2u16,
+        nscount: 3u16,
+        arcount: 4u16,
+    }
+    let raw: Vec<u8> = encode_header(h)
+    assert raw.len() == 12u64
+    // Byte 0..2: ID = 0xAB, 0xCD
+    assert raw[0u64] == 0xABu8
+    assert raw[1u64] == 0xCDu8
+    // Byte 2: QR(1)=0x80 | OPCODE(4<<3)=0x20 | AA(4) | TC(2) | RD(1) = 0xA7
+    assert raw[2u64] == 0xA7u8
+    // Byte 3: RA(0x80) | Z(0) | AD(0x20) | CD(0x10) | RCODE(3) = 0xB3
+    assert raw[3u64] == 0xB3u8
+
+    let decoded: Header = peek_header(raw.view_of())?
+    assert decoded == h
+
+    // Extended 12-bit RCODE assembly (RFC 6891)
+    let bv: ResponseCode = ResponseCode.from_parts(1u8, 0u8)
+    assert bv == .BadVers
+    assert bv.high() == 1u8
+    assert bv.low() == 0u8
+    assert bv.mnemonic() == "BADVERS"
+
+    let bc: ResponseCode = ResponseCode.from_parts(1u8, 7u8)
+    assert bc == .BadCookie
+    assert bc.to_u16() == 23u16
+    assert bc.high() == 1u8
+    assert bc.low() == 7u8
+    assert bc.mnemonic() == "BADCOOKIE"
+
+    // Header.response_from copies id, opcode, rd, cd (RFC 6895 §2)
+    let req: Header = Header { cd: true, opcode: .Update, ..Header.new_query(0x1234u16, true) }
+    let resp: Header = Header.response_from(req)
+    assert resp.id == 0x1234u16
+    assert resp.qr is .Response
+    assert resp.opcode == .Update
+    assert resp.rd
+    assert resp.cd
+    assert !resp.aa && !resp.ra && !resp.ad
+}
+
+test "name: RFC 1035 validation, hierarchy helpers, escapes, and RFC 4034 §6.1 canonical ordering" {
+    let root: Name = Name.root()
+    assert root.is_root()
+    assert root.label_count() == 0u64
+    assert root.wire_len() == 1u64
+    assert root.to_ascii() == "."
+    assert root.parent().is_none()
+
+    let a: Name = Name.parse("WWW.Example.COM.")?
+    let b: Name = Name.parse("www.example.com")?
+    assert a == b
+    assert a.label_count() == 3u64
+    assert a.to_ascii() == "WWW.Example.COM."
+    assert a.to_lowercase().to_ascii() == "www.example.com."
+    assert a.is_subdomain_of(Name.parse("example.com.")?)
+    assert a.is_subdomain_of(Name.parse("COM.")?)
+    assert a.is_subdomain_of(root)
+    assert a.is_subdomain_of(b)
+    assert !Name.parse("example.com.")?.is_subdomain_of(a)
+
+    let p1: Name = a.parent() ?? Name.root()
+    assert p1 == Name.parse("example.com.")?
+    let p2: Name = p1.parent() ?? Name.root()
+    assert p2 == Name.parse("com.")?
+    let p3: Name = p2.parent() ?? Name.root()
+    assert p3.is_root()
+
+    // Escapes round-trip (RFC 1035 §5.1)
+    let esc: Name = Name.parse("first\\.label.a\\\\b.\\001\\200.example.")?
+    assert esc.label_count() == 4u64
+    let printed: str = esc.to_ascii()
+    assert Name.parse(printed)? == esc
+
+    // Exact label 63 bytes OK, 64 bytes rejected
+    let ok63: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com."
+    assert Name.parse(ok63)?.label_count() == 2u64
+    let bad64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com."
+    let r64: Result<Name, DnsError> = try Name.parse(bad64)
+    assert r64 is .Err(.LabelTooLong { len: 64u64 })
+
+    // Exact wire len 255 bytes OK (4 labels of 61..63 bytes), 256 bytes rejected
+    let l63: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let l61: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    // 64 + 64 + 64 + 62 + 1 = 255
+    let ok255: str = "${l63}.${l63}.${l63}.${l61}."
+    assert Name.parse(ok255)?.wire_len() == 255u64
+    let bad256: str = "${l63}.${l63}.${l63}.${l61}c."
+    let r256: Result<Name, DnsError> = try Name.parse(bad256)
+    assert r256 is .Err(.NameTooLong { .. })
+
+    // RFC 4034 §6.1 official canonical ordering test vector!
+    let expected_order: Vec<Name> = Vec.new<Name>()
+    expected_order.push(Name.parse("example.")?)
+    expected_order.push(Name.parse("a.example.")?)
+    expected_order.push(Name.parse("yljkjljk.a.example.")?)
+    expected_order.push(Name.parse("Z.a.example.")?)
+    expected_order.push(Name.parse("zABC.a.EXAMPLE.")?)
+    expected_order.push(Name.parse("z.example.")?)
+    expected_order.push(Name.parse("\\001.z.example.")?)
+    expected_order.push(Name.parse("*.z.example.")?)
+    expected_order.push(Name.parse("\\200.z.example.")?)
+
+    // Verify strict pairwise ordering across all 9 canonical RFC 4034 §6.1 names
+    for i in 0u64..expected_order.len() {
+        for j in (i + 1u64)..expected_order.len() {
+            assert expected_order[i] < expected_order[j]
+            assert expected_order[j] > expected_order[i]
+        }
+    }
+
+    // Reverse and sort back with Vec.sort()
+    let shuffled: Vec<Name> = Vec.new<Name>()
+    let idx: u64 = expected_order.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        shuffled.push(expected_order[idx].clone())
+    }
+    shuffled.sort()
+    assert shuffled == expected_order
+}
+
+test "wire: real binary DNS query, chained compression response, and NXDOMAIN + SOA" {
+    // 1. Standard query for www.example.com. IN A (RFC 8484 §4.1 exact wire packet)
+    let raw_query: [u8; 33] = [
+        0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x77u8, 0x77u8, 0x77u8, 0x07u8, 0x65u8, 0x78u8, 0x61u8, 0x6Du8, 0x70u8, 0x6Cu8, 0x65u8,
+        0x03u8, 0x63u8, 0x6Fu8, 0x6Du8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    assert validate_header(raw_query)
+    let qmsg: Message = decode_message(raw_query)?
+    assert qmsg.header.id == 0u16
+    assert qmsg.header.qr is .Query
+    assert qmsg.header.rd
+    assert qmsg.questions.len() == 1u64
+    assert qmsg.questions[0u64].name == Name.parse("www.example.com.")?
+    assert qmsg.questions[0u64].qtype == .A
+    assert qmsg.questions[0u64].qclass == .In
+
+    // RFC 8484 DoH GET parameter exact vector match!
+    let doh_param: str = encode_doh_query_param(qmsg, true)?
+    assert doh_param == "AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB"
+    assert !doh_param.contains("=")
+    let from_doh: Message = decode_doh_query_param(doh_param)?
+    assert from_doh == qmsg
+
+    // 2. Real binary response with chained compression:
+    //    Question (off 12): www.example.com. (www@12, example@16, com@24)
+    //    Answer (off 33): ptr->12 CNAME target.example.com. (target + ptr->16)
+    //    Authority (off 57): ptr->16 NS ns1.example.com. (ns1 + ptr->16)
+    //    Additional (off 77): ptr->69 (ns1.example.com. chained -> ptr->16) A 93.184.216.34
+    let resp_wire: Vec<u8> = [
+        0x1Au8, 0x2Bu8, 0x85u8, 0x80u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+        // off 12: www.example.com. IN A
+        3u8, 119u8, 119u8, 119u8, 7u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 3u8, 99u8, 111u8, 109u8, 0u8,
+        0u8, 1u8, 0u8, 1u8,
+        // off 33: Answer: ptr->12 CNAME IN TTL=300 RDLEN=9: 6"target" + ptr->16
+        0xC0u8, 0x0Cu8, 0u8, 5u8, 0u8, 1u8, 0u8, 0u8, 1u8, 44u8, 0u8, 9u8,
+        6u8, 116u8, 97u8, 114u8, 103u8, 101u8, 116u8, 0xC0u8, 0x10u8,
+        // off 54: Authority: ptr->16 NS IN TTL=3600 RDLEN=6: 3"ns1" + ptr->16 (ns1 starts at off 66)
+        0xC0u8, 0x10u8, 0u8, 2u8, 0u8, 1u8, 0u8, 0u8, 14u8, 16u8, 0u8, 6u8,
+        3u8, 110u8, 115u8, 49u8, 0xC0u8, 0x10u8,
+        // off 72: Additional: ptr->66 (ns1 -> ptr->16!) A IN TTL=3600 RDLEN=4: 93.184.216.34
+        0xC0u8, 0x42u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 14u8, 16u8, 0u8, 4u8,
+        93u8, 184u8, 216u8, 34u8,
+    ]
+    let decoded_resp: Message = decode_message(resp_wire.view_of())?
+    assert decoded_resp.header.id == 0x1A2Bu16
+    assert decoded_resp.header.aa && decoded_resp.header.rd && decoded_resp.header.ra
+    assert decoded_resp.answers.len() == 1u64
+    assert decoded_resp.answers[0u64].name == Name.parse("www.example.com.")?
+    assert decoded_resp.answers[0u64].rdata == .Cname(Name.parse("target.example.com.")?)
+    assert decoded_resp.authorities[0u64].name == Name.parse("example.com.")?
+    assert decoded_resp.authorities[0u64].rdata == .Ns(Name.parse("ns1.example.com.")?)
+    assert decoded_resp.additionals[0u64].name == Name.parse("ns1.example.com.")?
+    assert decoded_resp.additionals[0u64].rdata == .A(Ipv4Addr.new(93u8, 184u8, 216u8, 34u8))
+
+    // Re-encode with compression -> compact and lossless
+    let re_comp: Vec<u8> = encode_message(decoded_resp, true)?
+    let re_uncomp: Vec<u8> = encode_message(decoded_resp, false)?
+    assert re_comp.len() < re_uncomp.len()
+    assert decode_message(re_comp.view_of())? == decoded_resp
+    assert decode_message(re_uncomp.view_of())? == decoded_resp
+
+    // 3. NXDOMAIN + SOA in Authority section
+    let nx_hdr: Header = Header {
+        qr: .Response,
+        aa: true,
+        rd: true,
+        rcode: .NxDomain,
+        ..Header.new_query(0x4242u16, true)
+    }
+    let nx_q: Vec<Question> = [Question { name: Name.parse("missing.example.com.")?, qtype: .A, qclass: .In }]
+    let soa_rr: Record = Record {
+        name: Name.parse("example.com.")?,
+        rtype: .Soa,
+        rclass: .In,
+        ttl: 900u32,
+        rdata: .Soa(SoaData {
+            mname: Name.parse("ns1.example.com.")?,
+            rname: Name.parse("hostmaster.example.com.")?,
+            serial: 2026123001u32,
+            refresh: 7200u32,
+            retry: 900u32,
+            expire: 1209600u32,
+            minimum: 300u32,
+        }),
+    }
+    let nx_msg: Message = Message {
+        header: nx_hdr,
+        questions: nx_q,
+        answers: Vec.new<Record>(),
+        authorities: [soa_rr],
+        additionals: Vec.new<Record>(),
+        edns: .None,
+    }
+    let nx_wire: Vec<u8> = encode_message(nx_msg, true)?
+    let nx_dec: Message = decode_message(nx_wire.view_of())?
+    assert nx_dec.header.rcode == .NxDomain
+    assert nx_dec.authorities.len() == 1u64
+    assert nx_dec.authorities[0u64].rdata == nx_msg.authorities[0u64].rdata
+}
+
+test "wire: EDNS0 OPT with ECS, Cookie, NSID, Padding, ExtendedDnsError, and extended RCODE" {
+    let ecs_v4: ClientSubnet = ClientSubnet {
+        address: .V4(Ipv4Addr.new(198u8, 51u8, 100u8, 0u8)),
+        source_prefix: 24u8,
+        scope_prefix: 24u8,
+    }
+    let ecs_v6: ClientSubnet = ClientSubnet {
+        address: .V6(Ipv6Addr.new(0x2001u16, 0x0DB8u16, 0xABCDu16, 0x1200u16, 0u16, 0u16, 0u16, 0u16)),
+        source_prefix: 56u8,
+        scope_prefix: 48u8,
+    }
+    let cookie: DnsCookie = DnsCookie {
+        client: [0x0Bu8, 0x64u8, 0xB4u8, 0xDCu8, 0xD7u8, 0xB0u8, 0xCCu8, 0x8Fu8],
+        server: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+    }
+    let edns: Edns = Edns {
+        udp_payload_size: 4096u16,
+        extended_rcode: 1u8, // combines with low=7 -> BADCOOKIE (23)
+        version: 0u8,
+        dnssec_ok: true,
+        z_flags: 0u16,
+        options: [
+            .ClientSubnet(ecs_v4),
+            .ClientSubnet(ecs_v6),
+            .Cookie(cookie),
+            .Nsid([0x6Eu8, 0x73u8, 0x31u8]),
+            .Padding([0u8, 0u8, 0u8, 0u8]),
+            .ExtendedDnsError(ExtendedDnsError { info_code: 6u16, extra_text: "" }),
+            .ExtendedDnsError(ExtendedDnsError { info_code: 9u16, extra_text: "DNSKEY Missing" }),
+            .Unknown { code: 65001u16, data: [0xDEu8, 0xADu8] },
+        ],
+    }
+    let hdr: Header = Header {
+        qr: .Response,
+        rcode: .BadCookie,
+        qdcount: 1u16,
+        arcount: 1u16,
+        ..Header.new_query(0x7777u16, true)
+    }
+    let msg: Message = Message {
+        header: hdr,
+        questions: [Question { name: Name.parse("example.org.")?, qtype: .Aaaa, qclass: .In }],
+        answers: Vec.new<Record>(),
+        authorities: Vec.new<Record>(),
+        additionals: Vec.new<Record>(),
+        edns: .Some(edns),
+    }
+    let wire: Vec<u8> = encode_message(msg, true)?
+    let dec: Message = decode_message(wire.view_of())?
+    assert dec.header.rcode == .BadCookie
+    assert dec.header.arcount == 1u16
+    assert dec.additionals.is_empty()
+    let .Some(de) = dec.edns else { assert false; return }
+    assert de.udp_payload_size == 4096u16
+    assert de.dnssec_ok
+    assert de.extended_rcode == 1u8
+    assert de.options.len() == 8u64
+    assert dec == msg
+
+    // Upstream hickory-dns test vector: multiple EDE options with same code (15)
+    let multi_ede_raw: [u8; 25] = [
+        0x00u8, 0x0Fu8, 0x00u8, 0x02u8, 0x00u8, 0x06u8,
+        0x00u8, 0x0Fu8, 0x00u8, 0x0Fu8, 0x00u8, 0x09u8,
+        0x55u8, 0x6Eu8, 0x6Bu8, 0x6Eu8, 0x6Fu8, 0x77u8, 0x6Eu8, 0x20u8, 0x65u8, 0x72u8, 0x72u8, 0x6Fu8, 0x72u8,
+    ]
+    let edes: Vec<EdnsOption> = decode_edns_options(multi_ede_raw, 0u64)?
+    assert edes.len() == 2u64
+    assert edes[0u64] == .ExtendedDnsError(ExtendedDnsError { info_code: 6u16, extra_text: "" })
+    assert edes[1u64] == .ExtendedDnsError(ExtendedDnsError { info_code: 9u16, extra_text: "Unknown error" })
+
+    // Invalid ECS non-zero host bits rejected (RFC 7871 §6)
+    let bad_ecs: [u8; 7] = [0x00u8, 0x01u8, 20u8, 0u8, 192u8, 0u8, 0x0Fu8]
+    let r_ecs: Result<ClientSubnet, DnsError> = try decode_client_subnet(bad_ecs, 0u64)
+    assert r_ecs is .Err(.InvalidClientSubnet { .. })
+
+    // Invalid Cookie length (12 bytes) rejected (RFC 7873 §4)
+    let bad_ck_opt: [u8; 16] = [
+        0x00u8, 0x0Au8, 0x00u8, 0x0Cu8,
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8,
+    ]
+    let r_ck: Result<Vec<EdnsOption>, DnsError> = try decode_edns_options(bad_ck_opt, 0u64)
+    assert r_ck is .Err(.InvalidCookieLength { len: 12u64 })
+}
+
+test "wire: all classic RDATA types, RFC 3597 non-compression guarantee, and TCP multi-frame stream" {
+    let dom: Name = Name.parse("svc.example.com.")?
+    let answers: Vec<Record> = [
+        Record { name: dom.clone(), rtype: .A, rclass: .In, ttl: 60u32, rdata: .A(Ipv4Addr.new(192u8, 0u8, 2u8, 1u8)) },
+        Record { name: dom.clone(), rtype: .Aaaa, rclass: .In, ttl: 60u32, rdata: .Aaaa(Ipv6Addr.parse("2001:db8::1")?) },
+        Record { name: dom.clone(), rtype: .Ns, rclass: .In, ttl: 300u32, rdata: .Ns(Name.parse("ns1.example.com.")?) },
+        Record { name: dom.clone(), rtype: .Cname, rclass: .In, ttl: 300u32, rdata: .Cname(Name.parse("alias.example.com.")?) },
+        Record { name: dom.clone(), rtype: .Ptr, rclass: .In, ttl: 300u32, rdata: .Ptr(Name.parse("host.example.com.")?) },
+        Record { name: dom.clone(), rtype: .Mx, rclass: .In, ttl: 300u32, rdata: .Mx(MxData { preference: 10u16, exchange: Name.parse("mail.example.com.")? }) },
+        Record { name: dom.clone(), rtype: .Txt, rclass: .In, ttl: 300u32, rdata: .Txt(TxtData { strings: [[118u8, 61u8, 115u8, 112u8, 102u8, 49u8], [32u8, 45u8, 97u8, 108u8, 108u8]] }) },
+        Record { name: dom.clone(), rtype: .Srv, rclass: .In, ttl: 300u32, rdata: .Srv(SrvData { priority: 10u16, weight: 20u16, port: 443u16, target: dom.clone() }) },
+        Record { name: dom.clone(), rtype: .Caa, rclass: .In, ttl: 300u32, rdata: .Caa(CaaData { flags: 128u8, tag: "issue", value: [108u8, 101u8, 116u8, 115u8, 101u8, 110u8, 99u8, 114u8, 121u8, 112u8, 116u8, 46u8, 111u8, 114u8, 103u8] }) },
+        Record { name: dom.clone(), rtype: .Naptr, rclass: .In, ttl: 300u32, rdata: .Naptr(NaptrData { order: 100u16, preference: 10u16, flags: [83u8], services: [83u8, 73u8, 80u8], regexp: Vec.new<u8>(), replacement: dom.clone() }) },
+        Record { name: dom.clone(), rtype: .Hinfo, rclass: .In, ttl: 300u32, rdata: .Hinfo(HinfoData { cpu: [88u8, 56u8, 54u8], os: [76u8, 105u8, 110u8, 117u8, 120u8] }) },
+        Record { name: dom.clone(), rtype: .Sshfp, rclass: .In, ttl: 300u32, rdata: .Sshfp(SshfpData { algorithm: 4u8, fp_type: 2u8, fingerprint: [0xABu8, 0xCDu8, 0xEFu8, 0x01u8] }) },
+        Record { name: dom.clone(), rtype: .Tlsa, rclass: .In, ttl: 300u32, rdata: .Tlsa(TlsaData { cert_usage: 3u8, selector: 1u8, matching_type: 1u8, cert_data: [0x11u8, 0x22u8, 0x33u8, 0x44u8] }) },
+        Record { name: dom.clone(), rtype: .Unknown(65280u16), rclass: .In, ttl: 300u32, rdata: .Unknown { rtype: 65280u16, data: [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8] } },
+    ]
+    let msg: Message = Message {
+        header: Header { qr: .Response, aa: true, qdcount: 1u16, ancount: 14u16, ..Header.new_query(0x9999u16, true) },
+        questions: [Question { name: dom.clone(), qtype: .Any, qclass: .In }],
+        answers,
+        authorities: Vec.new<Record>(),
+        additionals: Vec.new<Record>(),
+        edns: .None,
+    }
+    let wire_comp: Vec<u8> = encode_message(msg, true)?
+    let wire_raw: Vec<u8> = encode_message(msg, false)?
+    assert wire_comp.len() < wire_raw.len()
+    assert decode_message(wire_comp.view_of())? == msg
+    assert decode_message(wire_raw.view_of())? == msg
+
+    // RFC 3597 §4 strict check: SRV target MUST remain uncompressed even when compress == true!
+    let srv_only: Message = Message {
+        header: Header { qr: .Response, qdcount: 1u16, ancount: 1u16, ..Header.new_query(1u16, false) },
+        questions: [Question { name: dom.clone(), qtype: .Srv, qclass: .In }],
+        answers: [Record {
+            name: dom.clone(),
+            rtype: .Srv,
+            rclass: .In,
+            ttl: 60u32,
+            rdata: .Srv(SrvData { priority: 1u16, weight: 2u16, port: 80u16, target: dom.clone() }),
+        }],
+        authorities: Vec.new<Record>(),
+        additionals: Vec.new<Record>(),
+        edns: .None,
+    }
+    let srv_wire: Vec<u8> = encode_message(srv_only, true)?
+    // Header(12) + Q(17 + 4 = 21) = 33.
+    // Answer owner is compressed ptr 0xC0 0x0C (2B) + type(2) + class(2) + ttl(4) + rdlen(2) = 12B -> RDATA at 45.
+    // SRV RDATA = priority(2) + weight(2) + port(2) + uncompressed "svc.example.com." (17B) = 23B!
+    assert srv_wire[33u64] == 0xC0u8 && srv_wire[34u64] == 0x0Cu8
+    assert std.bytes.load_u16_be(srv_wire.view_of(), 43u64) == 23u16
+    assert srv_wire[51u64] == 3u8 // label len 3 for "svc", NOT 0xC0 pointer!
+
+    // TCP Framing: two consecutive frames in one stream
+    let f1: Vec<u8> = encode_tcp_framed(msg, true)?
+    let f2: Vec<u8> = encode_tcp_framed(srv_only, true)?
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f1.len() + f2.len())
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(f2.view_of())
+    let sview: [u8] = stream.view_of()
+
+    let p1: (Message, u64) = decode_tcp_framed(sview)?
+    assert p1.0 == msg
+    assert p1.1 == f1.len()
+    let p2: (Message, u64) = decode_tcp_framed(sview[p1.1..sview.len()])?
+    assert p2.0 == srv_only
+    assert p2.1 == f2.len()
+
+    // Truncated TCP frame fails cleanly
+    let trunc_tcp: Result<(Message, u64), DnsError> = try decode_tcp_framed(f1.view_of()[0u64..f1.len() - 1u64])
+    assert trunc_tcp is .Err(.InvalidTcpFrame { .. })
+}
+
+test "security: anti-DoS rejection of compression pointer loops, forward pointers, name > 255B, reserved labels, and invalid OPT" {
+    // 1. Direct self-pointer at offset 12: 0xC0 0x0C
+    let self_loop: [u8; 18] = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xC0u8, 0x0Cu8, 0u8, 1u8, 0u8, 1u8,
+    ]
+    let r1: Result<Message, DnsError> = try decode_message(self_loop)
+    assert r1 is .Err(.PointerLoop { at: 12u64 })
+
+    // 2. Forward pointer at offset 12 -> offset 16 (where valid root sits)
+    let fwd_ptr: [u8; 20] = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xC0u8, 0x10u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+    ]
+    let r2: Result<Message, DnsError> = try decode_message(fwd_ptr)
+    assert r2 is .Err(.ForwardPointer { at: 12u64, target: 16u64 })
+
+    // 3. Out-of-bounds pointer target
+    let oob_ptr: [u8; 18] = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xC0u8, 0xFFu8, 0u8, 1u8, 0u8, 1u8,
+    ]
+    let r3: Result<Message, DnsError> = try decode_message(oob_ptr)
+    assert r3 is .Err(.InvalidPointer { at: 12u64, target: 255u64 })
+
+    // 4. Subtle label-advance cycle: off 12 has 1-byte label 'a' (advances to 14), off 14 has backward ptr->12!
+    let label_cycle: [u8; 20] = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        1u8, 97u8, 0xC0u8, 0x0Cu8, 0u8, 1u8, 0u8, 1u8,
+    ]
+    let r4: Result<Message, DnsError> = try decode_message(label_cycle)
+    assert r4 is .Err(.PointerLoop { at: 14u64 })
+
+    // 5. Reserved label type bits 0x40 and 0x80
+    let bad_tag_40: [u8; 18] = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x41u8, 97u8, 0u8, 0u8, 1u8, 1u8,
+    ]
+    let r5: Result<Message, DnsError> = try decode_message(bad_tag_40)
+    assert r5 is .Err(.InvalidLabelType { at: 12u64, bits: 0x40u8 })
+
+    let bad_tag_80: [u8; 18] = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x81u8, 97u8, 0u8, 0u8, 1u8, 1u8,
+    ]
+    let r6: Result<Message, DnsError> = try decode_message(bad_tag_80)
+    assert r6 is .Err(.InvalidLabelType { at: 12u64, bits: 0x80u8 })
+
+    // 6. Pointer amplification expanding beyond 255 bytes
+    //    Header (12B) + 4 chains of 63B label + ptr to previous (4 * 64 = 256B + 1B root = 257B > 255B)
+    let amp: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(Header { qdcount: 1u16, ..Header.new_query(1u16, false) }, mut amp)
+    // First label at off 12: 63 'a's + 0x00 (65 bytes -> next at 77)
+    amp.push_byte(63u8)
+    for _ in 0u64..63u64 { amp.push_byte(97u8) }
+    amp.push_byte(0u8)
+    // Off 77: 63 'b's + ptr->12 (66 bytes -> next at 143)
+    amp.push_byte(63u8)
+    for _ in 0u64..63u64 { amp.push_byte(98u8) }
+    amp.push_u16_be(0xC000u16 | 12u16)
+    // Off 143: 63 'c's + ptr->77 (66 bytes -> next at 209)
+    amp.push_byte(63u8)
+    for _ in 0u64..63u64 { amp.push_byte(99u8) }
+    amp.push_u16_be(0xC000u16 | 77u16)
+    // Off 209: 63 'd's + ptr->143 -> total wire len = 64*4 + 1 = 257 > 255!
+    amp.push_byte(63u8)
+    for _ in 0u64..63u64 { amp.push_byte(100u8) }
+    amp.push_u16_be(0xC000u16 | 143u16)
+    let r7: Result<(Name, u64), DnsError> = try decode_name_at(amp.view_of(), 209u64)
+    assert r7 is .Err(.NameTooLong { .. })
+
+    // 7. Multiple OPT records rejected (RFC 6891 §6.1.1)
+    let dup_opt: Vec<u8> = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8,
+        0u8, 0u8, 41u8, 0x10u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 41u8, 0x10u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let r8: Result<Message, DnsError> = try decode_message(dup_opt.view_of())
+    assert r8 is .Err(.MultipleOptRecords)
+
+    // 8. Non-root OPT owner name rejected (RFC 6891 §6.1.2)
+    let bad_opt_owner: Vec<u8> = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        1u8, 97u8, 0u8, 0u8, 41u8, 0x10u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let r9: Result<Message, DnsError> = try decode_message(bad_opt_owner.view_of())
+    assert r9 is .Err(.InvalidOptOwner)
+
+    // 9. OPT misplaced in Answer section rejected
+    let opt_in_answer: Vec<u8> = [
+        0u8, 1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 41u8, 0x10u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let r10: Result<Message, DnsError> = try decode_message(opt_in_answer.view_of())
+    assert r10 is .Err(.InvalidEdns { .. })
+
+    // 10. Pointer hop depth exceeded (> 128 backward hops to valid root at offset 12)
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_header(Header { qdcount: 1u16, ..Header.new_query(1u16, false) }, mut deep)
+    deep.push_byte(0u8) // offset 12: root label
+    let prev_off: u16 = 12u16
+    for _ in 0u64..130u64 {
+        let cur_off: u16 = deep.len().to_u16()
+        deep.push_u16_be(0xC000u16 | prev_off)
+        prev_off = cur_off
+    }
+    let r11: Result<(Name, u64), DnsError> = try decode_name_at(deep.view_of(), prev_off.to_u64())
+    assert r11 is .Err(.PointerDepthExceeded { .. })
+}
+
+test "ip & helpers: IPv4/IPv6 RFC 5952 canonical formatting, TxtData splitting, and RFC 3597 non-compression across SVCB/NSEC/RRSIG/NAPTR" {
+    // IPv4 strict parsing & formatting
+    assert Ipv4Addr.parse("0.0.0.0")?.format() == "0.0.0.0"
+    assert Ipv4Addr.parse("255.255.255.255")?.to_u32() == 0xFFFF_FFFFu32
+    assert (try Ipv4Addr.parse("01.2.3.4")) is .Err(.InvalidAddress { .. })
+    assert (try Ipv4Addr.parse("256.0.0.1")) is .Err(.InvalidAddress { .. })
+    assert (try Ipv4Addr.parse("1.2.3")) is .Err(.InvalidAddress { .. })
+
+    // IPv6 RFC 5952 canonical formatting & strict parsing
+    assert Ipv6Addr.parse("::")?.format() == "::"
+    assert Ipv6Addr.parse("::1")?.format() == "::1"
+    assert Ipv6Addr.parse("2001:0db8:0000:0000:0000:0000:0002:0001")?.format() == "2001:db8::2:1"
+    // Single zero field MUST NOT be compressed to "::" (RFC 5952 §4.2.2)
+    assert Ipv6Addr.parse("2001:db8:0:1:1:1:1:1")?.format() == "2001:db8:0:1:1:1:1:1"
+    assert Ipv6Addr.parse("::ffff:192.0.2.128")?.format() == "::ffff:c000:280"
+    assert (try Ipv6Addr.parse("2001::db8::1")) is .Err(.InvalidAddress { .. })
+    assert (try Ipv6Addr.parse("2001:::1")) is .Err(.InvalidAddress { .. })
+    assert (try Ipv6Addr.parse("2001:db800::1")) is .Err(.InvalidAddress { .. })
+
+    // TxtData.from_str > 255 bytes auto-splits into 255-byte chunks and round-trips losslessly
+    let long_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+    for i in 0u64..300u64 {
+        long_buf.push_byte((97u64 + (i % 26u64)).to_u8())
+    }
+    let long_str: str = long_buf.to_str() ?? ""
+    let txt: TxtData = TxtData.from_str(long_str)
+    assert txt.strings.len() == 2u64
+    assert txt.strings[0u64].len() == 255u64
+    assert txt.strings[1u64].len() == 45u64
+    assert txt.concat_bytes().len() == 300u64
+
+    // RFC 3597: verify HTTPS, NSEC, RRSIG, and NAPTR never compress embedded names when compress == true
+    let dom: Name = Name.parse("app.example.com.")?
+    let check_msg: Message = Message {
+        header: Header { qr: .Response, qdcount: 1u16, ancount: 4u16, ..Header.new_query(7u16, true) },
+        questions: [Question { name: dom.clone(), qtype: .Any, qclass: .In }],
+        answers: [
+            Record { name: dom.clone(), rtype: .Https, rclass: .In, ttl: 60u32, rdata: .Https(SvcbData { priority: 1u16, target: dom.clone(), params: Vec.new<SvcParam>() }) },
+            Record { name: dom.clone(), rtype: .Nsec, rclass: .In, ttl: 60u32, rdata: .Nsec(NsecData { next_domain_name: dom.clone(), types: [.A] }) },
+            Record { name: dom.clone(), rtype: .Rrsig, rclass: .In, ttl: 60u32, rdata: .Rrsig(RrsigData { type_covered: .A, algorithm: 13u8, labels: 3u8, orig_ttl: 60u32, expiration: 200u32, inception: 100u32, key_tag: 1u16, signer_name: dom.clone(), signature: [0xABu8] }) },
+            Record { name: dom.clone(), rtype: .Naptr, rclass: .In, ttl: 60u32, rdata: .Naptr(NaptrData { order: 1u16, preference: 2u16, flags: Vec.new<u8>(), services: Vec.new<u8>(), regexp: Vec.new<u8>(), replacement: dom.clone() }) },
+        ],
+        authorities: Vec.new<Record>(),
+        additionals: Vec.new<Record>(),
+        edns: .None,
+    }
+    let comp: NameCompressor = NameCompressor.with_seed(0x0102030405060708u64, 0x1112131415161718u64)
+    let wire: Vec<u8> = encode_message_with_compressor(check_msg, true, mut comp)?
+    // Walk encoded answers to assert RDLEN matches uncompressed embedded name (17B for "app.example.com."):
+    // Header(12) + Question("app.example.com." 17B + 4B) = 33
+    let pos: u64 = 33u64
+    // 1) HTTPS: owner ptr(2) + hdr(8) + rdlen(2) -> rdlen = 2(prio) + 17(uncompressed target) = 19
+    assert std.bytes.load_u16_be(wire.view_of(), pos + 10u64) == 19u16
+    pos += 12u64 + 19u64
+    // 2) NSEC: rdlen = 17(uncompressed next_domain) + 3(bitmap 00 01 40) = 20
+    assert std.bytes.load_u16_be(wire.view_of(), pos + 10u64) == 20u16
+    pos += 12u64 + 20u64
+    // 3) RRSIG: rdlen = 18(fixed) + 17(uncompressed signer_name) + 1(sig) = 36
+    assert std.bytes.load_u16_be(wire.view_of(), pos + 10u64) == 36u16
+    pos += 12u64 + 36u64
+    // 4) NAPTR: rdlen = 4(order+pref) + 3(empty char-strings) + 17(uncompressed replacement) = 24
+    assert std.bytes.load_u16_be(wire.view_of(), pos + 10u64) == 24u16
+    assert decode_message(wire.view_of())? == check_msg
+
+    // Message.query helper & RFC 3597 class/type parsers + DnsError.format smoke checks
+    let qm: Message = Message.query(0x3333u16, dom, .Https)
+    assert qm.header.qdcount == 1u16
+    assert RecordClass.parse("CLASS42") == .Some(.Unknown(42u16))
+    assert RecordType.parse("TYPE65280") == .Some(.Unknown(65280u16))
+    assert !DnsError.PointerLoop { at: 12u64 }.format().is_empty()
+    assert !DnsError.MissingOrigin { line: 5u64 }.format().is_empty()
+}

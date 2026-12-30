@@ -1,0 +1,1396 @@
+/// RFC 1035 §5 Master Zonefile parser and canonical formatter (100% pure, sans-I/O).
+///
+/// Supports `$ORIGIN`, `$TTL`, `@`, relative/absolute names, `;` comments, multi-line `(...)`
+/// grouping, TTL shorthands (`1w`, `1d`, `2h30m`, `45s`), owner/TTL/class inheritance,
+/// RFC 1035 character-string escapes (`\"`, `\\`, `\DDD`), RFC 3597 generic syntax (`TYPEnnn \# len hex`),
+/// DNSSEC records (`DNSKEY`, `DS`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM`), and RFC 9460 `SVCB`/`HTTPS`.
+namespace dns_wire
+
+/// Parsed representation of an RFC 1035 master zonefile.
+@derive(Eq, Show)
+pub struct Zone {
+    /// Final active `$ORIGIN` (if supplied initially or set via `$ORIGIN`).
+    pub origin: Option<Name>,
+    /// Final active `$TTL` directive value (if set via `$TTL`).
+    pub default_ttl: Option<u32>,
+    /// Resource records parsed in file order.
+    pub records: Vec<Record>,
+}
+
+/// Internal lexer token produced from a single logical zonefile entry.
+priv struct ZoneToken {
+    priv raw: str,
+    priv quoted: bool,
+    priv col: u64,
+}
+
+/// Internal logical zonefile entry (spanning multiple physical lines when grouped by `(...)`).
+priv struct ZoneEntry {
+    priv line: u64,
+    priv leading_ws: bool,
+    priv tokens: Vec<ZoneToken>,
+}
+
+// --- TTL & Timestamp Helpers ---
+
+/// Parse an RFC 1035 / BIND TTL string (`"3600"`, `"1d"`, `"2h30m"`, `"1w2d3h4m5s"`).
+pub fn parse_ttl(s: str) -> u32 fails { DnsError } {
+    parse_ttl_at(s, 0u64)?
+}
+
+/// Parse a TTL string with line information for zonefile errors.
+pub fn parse_ttl_at(s: str, line: u64) -> u32 fails { DnsError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail .InvalidTtl { line }
+    }
+    let pos: u64 = 0u64
+    let total: u64 = 0u64
+    let seen_any: bool = false
+
+    while pos < n {
+        let num_start: u64 = pos
+        let val: u64 = 0u64
+        while pos < n {
+            let b: u8 = s.byte(pos)
+            if b >= 48u8 && b <= 57u8 {
+                val = val * 10u64 + (b - 48u8).to_u64()
+                if val > 0xFFFF_FFFFu64 {
+                    fail .InvalidTtl { line }
+                }
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if pos == num_start {
+            fail .InvalidTtl { line }
+        }
+        seen_any = true
+        let mult: u64 = if pos < n {
+            let u: u8 = ascii_lower_byte(s.byte(pos))
+            pos += 1u64
+            if u == 115u8 { // 's'
+                1u64
+            } else if u == 109u8 { // 'm'
+                60u64
+            } else if u == 104u8 { // 'h'
+                3600u64
+            } else if u == 100u8 { // 'd'
+                86400u64
+            } else if u == 119u8 { // 'w'
+                604800u64
+            } else {
+                fail .InvalidTtl { line }
+            }
+        } else {
+            1u64
+        }
+        if val > 0xFFFF_FFFFu64 / mult {
+            fail .InvalidTtl { line }
+        }
+        let add: u64 = val * mult
+        if total > 0xFFFF_FFFFu64 - add {
+            fail .InvalidTtl { line }
+        }
+        total += add
+    }
+
+    if !seen_any {
+        fail .InvalidTtl { line }
+    }
+    total.to_u32()
+}
+
+/// Check if a year is a Gregorian leap year.
+priv fn is_leap_year(y: u64) -> bool {
+    (y % 4u64 == 0u64 && y % 100u64 != 0u64) || (y % 400u64 == 0u64)
+}
+
+/// Days in a Gregorian month (`month` in `1..=12`).
+priv fn days_in_month(y: u64, m: u64) -> u64 {
+    match m {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64,
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64,
+        2u64 => if is_leap_year(y) { 29u64 } else { 28u64 },
+        _ => 0u64,
+    }
+}
+
+/// Parse an RRSIG timestamp: either a 32-bit Unix epoch integer or RFC 4034 §3.2 `YYYYMMDDHHmmSS`.
+priv fn parse_rrsig_time(s: str, line: u64) -> u32 fails { DnsError } {
+    if s.len() == 14u64 {
+        let yr: u64 = parse_u64_digits(s[0u64..4u64], line)?
+        let mo: u64 = parse_u64_digits(s[4u64..6u64], line)?
+        let dy: u64 = parse_u64_digits(s[6u64..8u64], line)?
+        let hr: u64 = parse_u64_digits(s[8u64..10u64], line)?
+        let mn: u64 = parse_u64_digits(s[10u64..12u64], line)?
+        let sc: u64 = parse_u64_digits(s[12u64..14u64], line)?
+        if yr < 1970u64 || yr > 2106u64 || mo < 1u64 || mo > 12u64 || dy < 1u64 || dy > days_in_month(yr, mo)
+            || hr > 23u64 || mn > 59u64 || sc > 59u64 {
+            fail .ZoneSyntax { line, col: 1u64 }
+        }
+        let days: u64 = 0u64
+        for y in 1970u64..yr {
+            days += if is_leap_year(y) { 366u64 } else { 365u64 }
+        }
+        for m in 1u64..mo {
+            days += days_in_month(yr, m)
+        }
+        days += dy - 1u64
+        let secs: u64 = days * 86400u64 + hr * 3600u64 + mn * 60u64 + sc
+        if secs > 0xFFFF_FFFFu64 {
+            fail .ZoneSyntax { line, col: 1u64 }
+        }
+        return secs.to_u32()
+    }
+    let v: u64 = parse_u64_digits(s, line)?
+    if v > 0xFFFF_FFFFu64 {
+        fail .ZoneSyntax { line, col: 1u64 }
+    }
+    v.to_u32()
+}
+
+/// Parse an unsigned decimal integer strictly (digits only).
+priv fn parse_u64_digits(s: str, line: u64) -> u64 fails { DnsError } {
+    if s.is_empty() {
+        fail .ZoneSyntax { line, col: 1u64 }
+    }
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => fail .ZoneSyntax { line, col: 1u64 }
+    }
+}
+
+/// Parse a `u8` decimal token.
+priv fn parse_u8_tok(s: str, line: u64) -> u8 fails { DnsError } {
+    let v: u64 = parse_u64_digits(s, line)?
+    if v > 255u64 {
+        fail .ZoneSyntax { line, col: 1u64 }
+    }
+    v.to_u8()
+}
+
+/// Parse a `u16` decimal token.
+priv fn parse_u16_tok(s: str, line: u64) -> u16 fails { DnsError } {
+    let v: u64 = parse_u64_digits(s, line)?
+    if v > 65535u64 {
+        fail .ZoneSyntax { line, col: 1u64 }
+    }
+    v.to_u16()
+}
+
+/// Parse a `u32` decimal token.
+priv fn parse_u32_tok(s: str, line: u64) -> u32 fails { DnsError } {
+    let v: u64 = parse_u64_digits(s, line)?
+    if v > 0xFFFF_FFFFu64 {
+        fail .ZoneSyntax { line, col: 1u64 }
+    }
+    v.to_u32()
+}
+
+// --- RFC 1035 Escape Decoding / Encoding ---
+
+/// Decode RFC 1035 `<character-string>` escape sequences (`\DDD` decimal 000..255 and `\X`).
+priv fn unescape_char_string(s: str, line: u64) -> Vec<u8> fails { DnsError } {
+    let n: u64 = s.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let pos: u64 = 0u64
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if b == 92u8 {
+            pos += 1u64
+            if pos >= n {
+                fail .ZoneSyntax { line, col: pos + 1u64 }
+            }
+            let e: u8 = s.byte(pos)
+            if e >= 48u8 && e <= 57u8 {
+                if pos + 2u64 >= n {
+                    fail .ZoneSyntax { line, col: pos + 1u64 }
+                }
+                let d1: u8 = s.byte(pos + 1u64)
+                let d2: u8 = s.byte(pos + 2u64)
+                if d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+                    fail .ZoneSyntax { line, col: pos + 1u64 }
+                }
+                let val: u64 = (e - 48u8).to_u64() * 100u64
+                    + (d1 - 48u8).to_u64() * 10u64
+                    + (d2 - 48u8).to_u64()
+                if val > 255u64 {
+                    fail .ZoneSyntax { line, col: pos + 1u64 }
+                }
+                out.push(val.to_u8())
+                pos += 3u64
+            } else {
+                out.push(e)
+                pos += 1u64
+            }
+        } else {
+            out.push(b)
+            pos += 1u64
+        }
+    }
+    out
+}
+
+/// Format raw bytes as a quoted RFC 1035 `<character-string>` (`"..."`).
+priv fn push_quoted_char_string(bytes: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(34u8)
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(b)
+        } else if b < 32u8 || b >= 127u8 {
+            let v: u64 = b.to_u64()
+            out.push_byte(92u8)
+            out.push_byte((48u64 + (v / 100u64)).to_u8())
+            out.push_byte((48u64 + ((v / 10u64) % 10u64)).to_u8())
+            out.push_byte((48u64 + (v % 10u64)).to_u8())
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+// --- Zonefile Lexer ---
+
+/// Lex an RFC 1035 master zonefile into logical entries, respecting `;` comments,
+/// quoted `"..."` strings (including escapes), and `(...)` multi-line grouping.
+priv fn lex_zone_entries(input: str) -> Vec<ZoneEntry> fails { DnsError } {
+    let entries: Vec<ZoneEntry> = Vec.new<ZoneEntry>()
+    let n: u64 = input.len()
+    let pos: u64 = 0u64
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+
+    let in_parens: bool = false
+    let cur_tokens: Vec<ZoneToken> = Vec.new<ZoneToken>()
+    let cur_line: u64 = 1u64
+    let cur_leading_ws: bool = false
+    let at_line_start: bool = true
+
+    while pos < n {
+        let b: u8 = input.byte(pos)
+
+        // End of line: \n or \r\n
+        if b == 10u8 || b == 13u8 {
+            if b == 13u8 && pos + 1u64 < n && input.byte(pos + 1u64) == 10u8 {
+                pos += 2u64
+            } else {
+                pos += 1u64
+            }
+            line += 1u64
+            col = 1u64
+            if !in_parens {
+                if !cur_tokens.is_empty() {
+                    entries.push(ZoneEntry {
+                        line: cur_line,
+                        leading_ws: cur_leading_ws,
+                        tokens: std.mem.take(mut cur_tokens),
+                    })
+                }
+                cur_leading_ws = false
+                at_line_start = true
+            }
+            continue
+        }
+
+        // Horizontal whitespace
+        if b == 32u8 || b == 9u8 {
+            if at_line_start && !in_parens && cur_tokens.is_empty() {
+                cur_leading_ws = true
+            }
+            pos += 1u64
+            col += 1u64
+            continue
+        }
+
+        // Comment ';' to end of physical line
+        if b == 59u8 {
+            while pos < n && input.byte(pos) != 10u8 && input.byte(pos) != 13u8 {
+                pos += 1u64
+                col += 1u64
+            }
+            continue
+        }
+
+        // Multi-line grouping '(' and ')'
+        if b == 40u8 {
+            if in_parens {
+                fail .ZoneSyntax { line, col }
+            }
+            if cur_tokens.is_empty() {
+                cur_line = line
+            }
+            in_parens = true
+            at_line_start = false
+            pos += 1u64
+            col += 1u64
+            continue
+        }
+        if b == 41u8 {
+            if !in_parens {
+                fail .ZoneSyntax { line, col }
+            }
+            in_parens = false
+            pos += 1u64
+            col += 1u64
+            continue
+        }
+
+        if cur_tokens.is_empty() {
+            cur_line = line
+        }
+        at_line_start = false
+
+        // Quoted string "..."
+        if b == 34u8 {
+            let tok_col: u64 = col
+            pos += 1u64
+            col += 1u64
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while pos < n {
+                let c: u8 = input.byte(pos)
+                if c == 34u8 {
+                    pos += 1u64
+                    col += 1u64
+                    closed = true
+                    break
+                }
+                if c == 92u8 {
+                    buf.push_byte(c)
+                    pos += 1u64
+                    col += 1u64
+                    if pos >= n {
+                        fail .ZoneSyntax { line, col }
+                    }
+                    let next_c: u8 = input.byte(pos)
+                    buf.push_byte(next_c)
+                    pos += 1u64
+                    if next_c == 10u8 {
+                        line += 1u64
+                        col = 1u64
+                    } else {
+                        col += 1u64
+                    }
+                } else {
+                    buf.push_byte(c)
+                    pos += 1u64
+                    if c == 10u8 {
+                        line += 1u64
+                        col = 1u64
+                    } else {
+                        col += 1u64
+                    }
+                }
+            }
+            if !closed {
+                fail .ZoneSyntax { line, col }
+            }
+            let raw_s: str = try { buf.to_str()? } catch { std.Malformed { at } => fail .InvalidUtf8 { at } }
+            cur_tokens.push(ZoneToken { raw: raw_s, quoted: true, col: tok_col })
+            continue
+        }
+
+        // Unquoted token (may contain embedded quotes such as `alpn="h2,h3"` in SVCB/HTTPS)
+        let tok_col: u64 = col
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let in_inner_quote: bool = false
+        while pos < n {
+            let c: u8 = input.byte(pos)
+            if in_inner_quote {
+                if c == 34u8 {
+                    buf.push_byte(c)
+                    in_inner_quote = false
+                    pos += 1u64
+                    col += 1u64
+                } else if c == 92u8 {
+                    buf.push_byte(c)
+                    pos += 1u64
+                    col += 1u64
+                    if pos >= n {
+                        fail .ZoneSyntax { line, col }
+                    }
+                    let ec: u8 = input.byte(pos)
+                    buf.push_byte(ec)
+                    pos += 1u64
+                    col += 1u64
+                } else if c == 10u8 || c == 13u8 {
+                    fail .ZoneSyntax { line, col }
+                } else {
+                    buf.push_byte(c)
+                    pos += 1u64
+                    col += 1u64
+                }
+            } else {
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 59u8 || c == 40u8 || c == 41u8 {
+                    break
+                }
+                if c == 34u8 {
+                    buf.push_byte(c)
+                    in_inner_quote = true
+                    pos += 1u64
+                    col += 1u64
+                } else if c == 92u8 {
+                    buf.push_byte(c)
+                    pos += 1u64
+                    col += 1u64
+                    if pos >= n {
+                        fail .ZoneSyntax { line, col }
+                    }
+                    let ec: u8 = input.byte(pos)
+                    buf.push_byte(ec)
+                    pos += 1u64
+                    col += 1u64
+                } else {
+                    buf.push_byte(c)
+                    pos += 1u64
+                    col += 1u64
+                }
+            }
+        }
+        if in_inner_quote {
+            fail .ZoneSyntax { line, col }
+        }
+        let raw_s: str = try { buf.to_str()? } catch { std.Malformed { at } => fail .InvalidUtf8 { at } }
+        cur_tokens.push(ZoneToken { raw: raw_s, quoted: false, col: tok_col })
+    }
+
+    if in_parens {
+        fail .ZoneSyntax { line, col }
+    }
+    if !cur_tokens.is_empty() {
+        entries.push(ZoneEntry {
+            line: cur_line,
+            leading_ws: cur_leading_ws,
+            tokens: move cur_tokens,
+        })
+    }
+    entries
+}
+
+// --- Zonefile RDATA Parsers ---
+
+/// Concatenate tokens `tokens[start..]` and decode as hexadecimal bytes.
+priv fn decode_hex_tokens(tokens: [ZoneToken], start: u64, line: u64) -> Vec<u8> fails { DnsError } {
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in start..tokens.len() {
+        joined.push_str(tokens[i].raw)
+    }
+    let hex_s: str = try { joined.to_str()? } catch { std.Malformed { .. } => fail .InvalidHex { line } }
+    if hex_s.is_empty() {
+        return Vec.new<u8>()
+    }
+    try {
+        std.enc.hex_decode_vec(hex_s)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidHex { line }
+    }
+}
+
+/// Concatenate tokens `tokens[start..]` and decode as standard RFC 4648 Base64 bytes.
+priv fn decode_base64_tokens(tokens: [ZoneToken], start: u64, line: u64) -> Vec<u8> fails { DnsError } {
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in start..tokens.len() {
+        joined.push_str(tokens[i].raw)
+    }
+    let b64_s: str = try { joined.to_str()? } catch { std.Malformed { .. } => fail .InvalidBase64 { line } }
+    if b64_s.is_empty() {
+        fail .InvalidBase64 { line }
+    }
+    try {
+        std.enc.base64_decode_vec(b64_s, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidBase64 { line }
+    }
+}
+
+/// Decode an RFC 5155 Base32Hex (case-insensitive, unpadded) hash token.
+priv fn decode_base32hex_token(s: str, line: u64) -> Vec<u8> fails { DnsError } {
+    let up: str = ascii_upper_str(s)
+    if up.is_empty() {
+        fail .InvalidBase32 { line }
+    }
+    try {
+        std.enc.base32_decode_vec(up, .HexNoPad)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidBase32 { line }
+    }
+}
+
+/// Split an RFC 9460 Appendix A.1 comma-separated byte list with `\,` and `\\` escaping.
+priv fn split_rfc9460_comma_list(raw: [u8], line: u64) -> Vec<Vec<u8>> fails { DnsError } {
+    let items: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let cur: Vec<u8> = Vec.new<u8>()
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail .InvalidSvcParam { at: line }
+    }
+    while pos < n {
+        let b: u8 = raw[pos]
+        if b == 92u8 {
+            pos += 1u64
+            if pos >= n {
+                fail .InvalidSvcParam { at: line }
+            }
+            let e: u8 = raw[pos]
+            if e != 44u8 && e != 92u8 {
+                fail .InvalidSvcParam { at: line }
+            }
+            cur.push(e)
+            pos += 1u64
+        } else if b == 44u8 {
+            if cur.is_empty() {
+                fail .InvalidSvcParam { at: line }
+            }
+            items.push(std.mem.take(mut cur))
+            pos += 1u64
+            if pos == n {
+                // Trailing comma
+                fail .InvalidSvcParam { at: line }
+            }
+        } else {
+            cur.push(b)
+            pos += 1u64
+        }
+    }
+    if cur.is_empty() {
+        fail .InvalidSvcParam { at: line }
+    }
+    items.push(move cur)
+    items
+}
+
+/// Split an ASCII comma-separated token string (no escapes allowed, e.g. `mandatory`, `ipv4hint`, `ipv6hint`).
+priv fn split_plain_comma_list(s: str, line: u64) -> Vec<str> fails { DnsError } {
+    if s.is_empty() {
+        fail .InvalidSvcParam { at: line }
+    }
+    let parts: Vec<str> = s.split(",")
+    for i in 0u64..parts.len() {
+        if parts[i].is_empty() {
+            fail .InvalidSvcParam { at: line }
+        }
+    }
+    parts
+}
+
+/// Parse RFC 9460 `SVCB`/`HTTPS` RDATA tokens in zonefile presentation format.
+priv fn parse_svcb_tokens(
+    tokens: [ZoneToken],
+    start: u64,
+    origin: Option<Name>,
+    line: u64,
+) -> SvcbData fails { DnsError } {
+    if start + 2u64 > tokens.len() {
+        fail .ZoneSyntax { line, col: 1u64 }
+    }
+    let priority: u16 = parse_u16_tok(tokens[start].raw, line)?
+    let target: Name = Name.parse_with_origin(tokens[start + 1u64].raw, origin, line)?
+    let params: Vec<SvcParam> = Vec.new<SvcParam>()
+
+    for i in (start + 2u64)..tokens.len() {
+        let tok: view str = tokens[i].raw
+        let eq_pos: Option<u64> = try { .Some(tok.find("=")?) } catch { NotFound {} => .None }
+        let key_s: view str = if eq_pos is .Some(p) { tok[0u64..p] } else { tok }
+        let key_opt: Option<SvcParamKey> = SvcParamKey.parse(key_s)
+        let .Some(key) = key_opt else { fail .InvalidSvcParam { at: line } }
+
+        // Check for duplicate key
+        for existing in 0u64..params.len() {
+            if params[existing].key.to_u16() == key.to_u16() {
+                fail .DuplicateSvcParam { key: key.to_u16() }
+            }
+        }
+
+        let has_val: bool = eq_pos.is_some()
+        let raw_val_str: str = if eq_pos is .Some(p) {
+            let v: str = tok[p + 1u64..tok.len()].clone()
+            if v.len() >= 2u64 && v.byte(0u64) == 34u8 && v.byte(v.len() - 1u64) == 34u8 {
+                v[1u64..v.len() - 1u64].clone()
+            } else if v == "\"" {
+                fail .InvalidSvcParam { at: line }
+            } else {
+                v
+            }
+        } else {
+            ""
+        }
+
+        let value: SvcParamValue = match key {
+            .Mandatory => {
+                if !has_val || raw_val_str.is_empty() {
+                    fail .InvalidSvcParam { at: line }
+                }
+                let parts: Vec<str> = split_plain_comma_list(raw_val_str, line)?
+                let mkeys: Vec<SvcParamKey> = Vec.with_capacity<SvcParamKey>(parts.len())
+                for j in 0u64..parts.len() {
+                    let mk_opt: Option<SvcParamKey> = SvcParamKey.parse(parts[j])
+                    let .Some(mk) = mk_opt else { fail .InvalidSvcParam { at: line } }
+                    if mk is .Mandatory {
+                        fail .InvalidSvcParam { at: line }
+                    }
+                    mkeys.push(mk)
+                }
+                mkeys.sort()
+                for j in 1u64..mkeys.len() {
+                    if mkeys[j].to_u16() == mkeys[j - 1u64].to_u16() {
+                        fail .InvalidSvcParam { at: line }
+                    }
+                }
+                .Mandatory(mkeys)
+            },
+            .Alpn => {
+                if !has_val || raw_val_str.is_empty() {
+                    fail .InvalidSvcParam { at: line }
+                }
+                // RFC 9460 Appendix A.1 two-stage decoding: char-string unescape, then comma-list split.
+                let stage1: Vec<u8> = unescape_char_string(raw_val_str, line)?
+                let items: Vec<Vec<u8>> = split_rfc9460_comma_list(stage1.view_of(), line)?
+                for j in 0u64..items.len() {
+                    if items[j].is_empty() || items[j].len() > 255u64 {
+                        fail .InvalidSvcParam { at: line }
+                    }
+                }
+                .Alpn(items)
+            },
+            .NoDefaultAlpn => {
+                if has_val && !raw_val_str.is_empty() {
+                    fail .InvalidSvcParam { at: line }
+                }
+                .NoDefaultAlpn
+            },
+            .Port => {
+                if !has_val || raw_val_str.is_empty() {
+                    fail .InvalidSvcParam { at: line }
+                }
+                .Port(parse_u16_tok(raw_val_str, line)?)
+            },
+            .Ipv4Hint => {
+                if !has_val || raw_val_str.is_empty() {
+                    fail .InvalidSvcParam { at: line }
+                }
+                let parts: Vec<str> = split_plain_comma_list(raw_val_str, line)?
+                let ips: Vec<Ipv4Addr> = Vec.with_capacity<Ipv4Addr>(parts.len())
+                for j in 0u64..parts.len() {
+                    ips.push(parse_ipv4_at(parts[j], line)?)
+                }
+                .Ipv4Hint(ips)
+            },
+            .Ech => {
+                if !has_val || raw_val_str.is_empty() {
+                    fail .InvalidSvcParam { at: line }
+                }
+                let decoded: Vec<u8> = try {
+                    std.enc.base64_decode_vec(raw_val_str, .Standard)?
+                } catch {
+                    std.Malformed { .. } => fail .InvalidBase64 { line }
+                }
+                if decoded.is_empty() {
+                    fail .InvalidSvcParam { at: line }
+                }
+                .Ech(decoded)
+            },
+            .Ipv6Hint => {
+                if !has_val || raw_val_str.is_empty() {
+                    fail .InvalidSvcParam { at: line }
+                }
+                let parts: Vec<str> = split_plain_comma_list(raw_val_str, line)?
+                let ips: Vec<Ipv6Addr> = Vec.with_capacity<Ipv6Addr>(parts.len())
+                for j in 0u64..parts.len() {
+                    ips.push(parse_ipv6_at(parts[j], line)?)
+                }
+                .Ipv6Hint(ips)
+            },
+            .Unknown(_) => {
+                let unescaped: Vec<u8> = if has_val {
+                    unescape_char_string(raw_val_str, line)?
+                } else {
+                    Vec.new<u8>()
+                }
+                .Unknown(unescaped)
+            },
+        }
+        params.push(SvcParam { key, value })
+    }
+
+    // Sort SvcParams canonically by ascending key code (RFC 9460 §2.1 & §2.2).
+    params.sort_by { (a: SvcParam, b: SvcParam) -> Ordering =>
+        let ka: u16 = a.key.to_u16()
+        let kb: u16 = b.key.to_u16()
+        if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+    }
+
+    // RFC 9460 §8: every key in `mandatory` must be present in `params`.
+    for i in 0u64..params.len() {
+        if params[i].value is .Mandatory(mkeys) {
+            for j in 0u64..mkeys.len() {
+                let want: u16 = mkeys[j].to_u16()
+                let found: bool = for p in 0u64..params.len() {
+                    if params[p].key.to_u16() == want {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    fail .InvalidSvcParam { at: line }
+                }
+            }
+        }
+    }
+
+    SvcbData { priority, target, params }
+}
+
+/// Parse zonefile RDATA tokens for `rtype` starting at token index `start`.
+priv fn parse_zone_rdata(
+    rtype: RecordType,
+    tokens: [ZoneToken],
+    start: u64,
+    origin: Option<Name>,
+    line: u64,
+) -> RData fails { DnsError } {
+    if start >= tokens.len() {
+        fail .ZoneSyntax { line, col: 1u64 }
+    }
+
+    // RFC 3597 generic RDATA representation: `\# <len> [hex...]`
+    if !tokens[start].quoted && tokens[start].raw == "\\#" {
+        if start + 1u64 >= tokens.len() {
+            fail .ZoneSyntax { line, col: tokens[start].col }
+        }
+        let expected_len: u64 = parse_u16_tok(tokens[start + 1u64].raw, line)?.to_u64()
+        let raw: Vec<u8> = decode_hex_tokens(tokens, start + 2u64, line)?
+        if raw.len() != expected_len {
+            fail .InvalidRdataLength { expected: expected_len, found: raw.len() }
+        }
+        if rtype is .Unknown(code) {
+            return .Unknown { rtype: code, data: raw }
+        }
+        return decode_rdata(raw.view_of(), rtype, 0u64, expected_len)?
+    }
+
+    let rem: u64 = tokens.len() - start
+    match rtype {
+        .A => {
+            if rem != 1u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            .A(parse_ipv4_at(tokens[start].raw, line)?)
+        },
+        .Aaaa => {
+            if rem != 1u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            .Aaaa(parse_ipv6_at(tokens[start].raw, line)?)
+        },
+        .Ns => {
+            if rem != 1u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            .Ns(Name.parse_with_origin(tokens[start].raw, origin, line)?)
+        },
+        .Cname => {
+            if rem != 1u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            .Cname(Name.parse_with_origin(tokens[start].raw, origin, line)?)
+        },
+        .Ptr => {
+            if rem != 1u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            .Ptr(Name.parse_with_origin(tokens[start].raw, origin, line)?)
+        },
+        .Mx => {
+            if rem != 2u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let pref: u16 = parse_u16_tok(tokens[start].raw, line)?
+            let exch: Name = Name.parse_with_origin(tokens[start + 1u64].raw, origin, line)?
+            .Mx(MxData { preference: pref, exchange: exch })
+        },
+        .Txt => {
+            let strings: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(rem)
+            for i in start..tokens.len() {
+                let decoded: Vec<u8> = unescape_char_string(tokens[i].raw, line)?
+                if decoded.len() > 255u64 {
+                    fail .InvalidCharacterString { at: line }
+                }
+                strings.push(move decoded)
+            }
+            .Txt(TxtData { strings })
+        },
+        .Soa => {
+            if rem != 7u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let mname: Name = Name.parse_with_origin(tokens[start].raw, origin, line)?
+            let rname: Name = Name.parse_with_origin(tokens[start + 1u64].raw, origin, line)?
+            let serial: u32 = parse_u32_tok(tokens[start + 2u64].raw, line)?
+            let refresh: u32 = parse_ttl_at(tokens[start + 3u64].raw, line)?
+            let retry: u32 = parse_ttl_at(tokens[start + 4u64].raw, line)?
+            let expire: u32 = parse_ttl_at(tokens[start + 5u64].raw, line)?
+            let minimum: u32 = parse_ttl_at(tokens[start + 6u64].raw, line)?
+            .Soa(SoaData { mname, rname, serial, refresh, retry, expire, minimum })
+        },
+        .Srv => {
+            if rem != 4u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let priority: u16 = parse_u16_tok(tokens[start].raw, line)?
+            let weight: u16 = parse_u16_tok(tokens[start + 1u64].raw, line)?
+            let port: u16 = parse_u16_tok(tokens[start + 2u64].raw, line)?
+            let target: Name = Name.parse_with_origin(tokens[start + 3u64].raw, origin, line)?
+            .Srv(SrvData { priority, weight, port, target })
+        },
+        .Caa => {
+            if rem != 3u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let flags: u8 = parse_u8_tok(tokens[start].raw, line)?
+            let tag: str = tokens[start + 1u64].raw.clone()
+            if tag.is_empty() || tag.len() > 255u64 {
+                fail .InvalidCharacterString { at: line }
+            }
+            let value: Vec<u8> = unescape_char_string(tokens[start + 2u64].raw, line)?
+            .Caa(CaaData { flags, tag, value })
+        },
+        .Naptr => {
+            if rem != 6u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let order: u16 = parse_u16_tok(tokens[start].raw, line)?
+            let preference: u16 = parse_u16_tok(tokens[start + 1u64].raw, line)?
+            let flags: Vec<u8> = unescape_char_string(tokens[start + 2u64].raw, line)?
+            let services: Vec<u8> = unescape_char_string(tokens[start + 3u64].raw, line)?
+            let regexp: Vec<u8> = unescape_char_string(tokens[start + 4u64].raw, line)?
+            if flags.len() > 255u64 || services.len() > 255u64 || regexp.len() > 255u64 {
+                fail .InvalidCharacterString { at: line }
+            }
+            let replacement: Name = Name.parse_with_origin(tokens[start + 5u64].raw, origin, line)?
+            .Naptr(NaptrData { order, preference, flags, services, regexp, replacement })
+        },
+        .Hinfo => {
+            if rem != 2u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let cpu: Vec<u8> = unescape_char_string(tokens[start].raw, line)?
+            let os: Vec<u8> = unescape_char_string(tokens[start + 1u64].raw, line)?
+            if cpu.len() > 255u64 || os.len() > 255u64 {
+                fail .InvalidCharacterString { at: line }
+            }
+            .Hinfo(HinfoData { cpu, os })
+        },
+        .Sshfp => {
+            if rem < 3u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let algorithm: u8 = parse_u8_tok(tokens[start].raw, line)?
+            let fp_type: u8 = parse_u8_tok(tokens[start + 1u64].raw, line)?
+            let fingerprint: Vec<u8> = decode_hex_tokens(tokens, start + 2u64, line)?
+            if fingerprint.is_empty() { fail .InvalidHex { line } }
+            .Sshfp(SshfpData { algorithm, fp_type, fingerprint })
+        },
+        .Tlsa => {
+            if rem < 4u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let cert_usage: u8 = parse_u8_tok(tokens[start].raw, line)?
+            let selector: u8 = parse_u8_tok(tokens[start + 1u64].raw, line)?
+            let matching_type: u8 = parse_u8_tok(tokens[start + 2u64].raw, line)?
+            let cert_data: Vec<u8> = decode_hex_tokens(tokens, start + 3u64, line)?
+            if cert_data.is_empty() { fail .InvalidHex { line } }
+            .Tlsa(TlsaData { cert_usage, selector, matching_type, cert_data })
+        },
+        .Ds => {
+            if rem < 4u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let key_tag: u16 = parse_u16_tok(tokens[start].raw, line)?
+            let algorithm: u8 = parse_u8_tok(tokens[start + 1u64].raw, line)?
+            let digest_type: u8 = parse_u8_tok(tokens[start + 2u64].raw, line)?
+            let digest: Vec<u8> = decode_hex_tokens(tokens, start + 3u64, line)?
+            if digest.is_empty() { fail .InvalidHex { line } }
+            .Ds(DsData { key_tag, algorithm, digest_type, digest })
+        },
+        .Dnskey => {
+            if rem < 4u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let flags: u16 = parse_u16_tok(tokens[start].raw, line)?
+            let protocol: u8 = parse_u8_tok(tokens[start + 1u64].raw, line)?
+            if protocol != 3u8 { fail .InvalidDnskeyProtocol { protocol } }
+            let algorithm: u8 = parse_u8_tok(tokens[start + 2u64].raw, line)?
+            let public_key: Vec<u8> = decode_base64_tokens(tokens, start + 3u64, line)?
+            .Dnskey(DnskeyData { flags, protocol, algorithm, public_key })
+        },
+        .Rrsig => {
+            if rem < 9u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let tc_opt: Option<RecordType> = RecordType.parse(tokens[start].raw)
+            let .Some(type_covered) = tc_opt else { fail .UnknownRecordType { line } }
+            let algorithm: u8 = parse_u8_tok(tokens[start + 1u64].raw, line)?
+            let labels: u8 = parse_u8_tok(tokens[start + 2u64].raw, line)?
+            let orig_ttl: u32 = parse_ttl_at(tokens[start + 3u64].raw, line)?
+            let expiration: u32 = parse_rrsig_time(tokens[start + 4u64].raw, line)?
+            let inception: u32 = parse_rrsig_time(tokens[start + 5u64].raw, line)?
+            let key_tag: u16 = parse_u16_tok(tokens[start + 6u64].raw, line)?
+            let signer_name: Name = Name.parse_with_origin(tokens[start + 7u64].raw, origin, line)?
+            let signature: Vec<u8> = decode_base64_tokens(tokens, start + 8u64, line)?
+            .Rrsig(RrsigData {
+                type_covered,
+                algorithm,
+                labels,
+                orig_ttl,
+                expiration,
+                inception,
+                key_tag,
+                signer_name,
+                signature,
+            })
+        },
+        .Nsec => {
+            if rem < 2u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let next_domain_name: Name = Name.parse_with_origin(tokens[start].raw, origin, line)?
+            let types: Vec<RecordType> = Vec.with_capacity<RecordType>(rem - 1u64)
+            for i in (start + 1u64)..tokens.len() {
+                let rt_opt: Option<RecordType> = RecordType.parse(tokens[i].raw)
+                let .Some(rt) = rt_opt else { fail .UnknownRecordType { line } }
+                types.push(rt)
+            }
+            types.sort()
+            .Nsec(NsecData { next_domain_name, types })
+        },
+        .Nsec3 => {
+            if rem < 5u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let hash_algorithm: u8 = parse_u8_tok(tokens[start].raw, line)?
+            let flags: u8 = parse_u8_tok(tokens[start + 1u64].raw, line)?
+            let iterations: u16 = parse_u16_tok(tokens[start + 2u64].raw, line)?
+            let salt_s: str = tokens[start + 3u64].raw
+            let salt: Vec<u8> = if salt_s == "-" {
+                Vec.new<u8>()
+            } else {
+                try { std.enc.hex_decode_vec(salt_s)? } catch { std.Malformed { .. } => fail .InvalidHex { line } }
+            }
+            if salt.len() > 255u64 { fail .InvalidCharacterString { at: line } }
+            let next_hashed_owner_name: Vec<u8> = decode_base32hex_token(tokens[start + 4u64].raw, line)?
+            if next_hashed_owner_name.len() > 255u64 { fail .InvalidCharacterString { at: line } }
+            let types: Vec<RecordType> = Vec.new<RecordType>()
+            for i in (start + 5u64)..tokens.len() {
+                let rt_opt: Option<RecordType> = RecordType.parse(tokens[i].raw)
+                let .Some(rt) = rt_opt else { fail .UnknownRecordType { line } }
+                types.push(rt)
+            }
+            types.sort()
+            .Nsec3(Nsec3Data { hash_algorithm, flags, iterations, salt, next_hashed_owner_name, types })
+        },
+        .Nsec3Param => {
+            if rem != 4u64 { fail .ZoneSyntax { line, col: tokens[start].col } }
+            let hash_algorithm: u8 = parse_u8_tok(tokens[start].raw, line)?
+            let flags: u8 = parse_u8_tok(tokens[start + 1u64].raw, line)?
+            let iterations: u16 = parse_u16_tok(tokens[start + 2u64].raw, line)?
+            let salt_s: str = tokens[start + 3u64].raw
+            let salt: Vec<u8> = if salt_s == "-" {
+                Vec.new<u8>()
+            } else {
+                try { std.enc.hex_decode_vec(salt_s)? } catch { std.Malformed { .. } => fail .InvalidHex { line } }
+            }
+            if salt.len() > 255u64 { fail .InvalidCharacterString { at: line } }
+            .Nsec3Param(Nsec3ParamData { hash_algorithm, flags, iterations, salt })
+        },
+        .Svcb => .Svcb(parse_svcb_tokens(tokens, start, origin, line)?),
+        .Https => .Https(parse_svcb_tokens(tokens, start, origin, line)?),
+        _ => fail .UnknownRecordType { line },
+    }
+}
+
+/// Parse an RFC 1035 master zonefile from `input` with an optional initial `$ORIGIN`.
+pub fn parse_zone(input: str, initial_origin: Option<Name>) -> Zone fails { DnsError } {
+    let entries: Vec<ZoneEntry> = lex_zone_entries(input)?
+    let origin: Option<Name> = initial_origin.clone()
+    let default_ttl: Option<u32> = .None
+    let last_ttl: Option<u32> = .None
+    let last_class: RecordClass = .In
+    let last_owner: Option<Name> = .None
+    let records: Vec<Record> = Vec.new<Record>()
+
+    for ei in 0u64..entries.len() {
+        let entry: view ZoneEntry = entries[ei]
+        let toks: [ZoneToken] = entry.tokens.view_of()
+        let line: u64 = entry.line
+        if toks.len() == 0u64 {
+            continue
+        }
+
+        // Control directives: $ORIGIN, $TTL, $INCLUDE
+        if !entry.leading_ws && !toks[0u64].quoted && !toks[0u64].raw.is_empty() && toks[0u64].raw.byte(0u64) == 36u8 {
+            let dir: str = ascii_upper_str(toks[0u64].raw)
+            if dir == "$$ORIGIN" {
+                if toks.len() != 2u64 {
+                    fail .ZoneSyntax { line, col: toks[0u64].col }
+                }
+                let new_orig: Name = Name.parse_with_origin(toks[1u64].raw, origin, line)?
+                origin = .Some(move new_orig)
+                continue
+            }
+            if dir == "$$TTL" {
+                if toks.len() != 2u64 {
+                    fail .ZoneSyntax { line, col: toks[0u64].col }
+                }
+                default_ttl = .Some(parse_ttl_at(toks[1u64].raw, line)?)
+                continue
+            }
+            fail .UnsupportedDirective { line }
+        }
+
+        // Resource Record entry
+        let idx: u64 = 0u64
+        let owner: Name = if entry.leading_ws {
+            let .Some(prev_owner) = last_owner else { fail .ZoneSyntax { line, col: toks[0u64].col } }
+            prev_owner.clone()
+        } else {
+            let parsed_owner: Name = Name.parse_with_origin(toks[0u64].raw, origin, line)?
+            idx = 1u64
+            last_owner = .Some(parsed_owner.clone())
+            parsed_owner
+        }
+
+        // Optional [<TTL>] [<class>] or [<class>] [<TTL>]
+        let rec_ttl_opt: Option<u32> = .None
+        let rec_class_opt: Option<RecordClass> = .None
+        for _ in 0u64..2u64 {
+            if idx >= toks.len() || toks[idx].quoted {
+                break
+            }
+            let raw_t: str = toks[idx].raw
+            if rec_class_opt.is_none() {
+                if RecordClass.parse(raw_t) is .Some(rc) {
+                    rec_class_opt = .Some(rc)
+                    idx += 1u64
+                    continue
+                }
+            }
+            if rec_ttl_opt.is_none() && !raw_t.is_empty() && raw_t.byte(0u64) >= 48u8 && raw_t.byte(0u64) <= 57u8 {
+                let maybe_ttl: Option<u32> = try { .Some(parse_ttl_at(raw_t, line)?) } catch { DnsError.InvalidTtl { .. } => .None, _ => ? }
+                if maybe_ttl is .Some(t) {
+                    rec_ttl_opt = .Some(t)
+                    idx += 1u64
+                    continue
+                }
+            }
+            break
+        }
+
+        if idx >= toks.len() || toks[idx].quoted {
+            fail .ZoneSyntax { line, col: 1u64 }
+        }
+        let rtype_opt: Option<RecordType> = RecordType.parse(toks[idx].raw)
+        let .Some(rtype) = rtype_opt else { fail .UnknownRecordType { line } }
+        idx += 1u64
+
+        let rclass: RecordClass = match rec_class_opt {
+            .Some(rc) => {
+                last_class = rc
+                rc
+            },
+            .None => last_class,
+        }
+        let ttl: u32 = match rec_ttl_opt {
+            .Some(t) => {
+                last_ttl = .Some(t)
+                t
+            },
+            .None => match default_ttl {
+                .Some(dt) => dt,
+                .None => match last_ttl {
+                    .Some(lt) => lt,
+                    .None => 0u32,
+                },
+            },
+        }
+
+        let rdata: RData = parse_zone_rdata(rtype, toks, idx, origin, line)?
+        records.push(Record { name: owner, rtype, rclass, ttl, rdata })
+    }
+
+    Zone { origin, default_ttl, records }
+}
+
+// --- Canonical Zonefile Formatter ---
+
+/// Format an RFC 9460 `SvcbData` payload in canonical zonefile presentation format.
+priv fn push_formatted_svcb(svcb: SvcbData, mut out: std.bytes.Bytes) {
+    out.push_u64(svcb.priority.to_u64())
+    out.push_byte(32u8)
+    out.push_str(svcb.target.to_ascii())
+
+    for i in 0u64..svcb.params.len() {
+        let p: view SvcParam = svcb.params[i]
+        out.push_byte(32u8)
+        out.push_str(p.key.to_str())
+        match p.value {
+            .Mandatory(keys) => {
+                out.push_byte(61u8)
+                for j in 0u64..keys.len() {
+                    if j > 0u64 { out.push_byte(44u8) }
+                    out.push_str(keys[j].to_str())
+                }
+            },
+            .Alpn(ids) => {
+                out.push_str("=\"")
+                for j in 0u64..ids.len() {
+                    if j > 0u64 { out.push_byte(44u8) }
+                    let id: [u8] = ids[j].view_of()
+                    for k in 0u64..id.len() {
+                        let b: u8 = id[k]
+                        if b == 92u8 {
+                            // Two-stage escape (RFC 9460 Appendix A.1): \ -> \\ (stage 2) -> \\\\ (stage 1)
+                            out.push_str("\\\\\\\\")
+                        } else if b == 44u8 {
+                            // Comma escape: , -> \, (stage 2) -> \\, (stage 1)
+                            out.push_str("\\\\,")
+                        } else if b == 34u8 {
+                            out.push_str("\\\"")
+                        } else if b < 32u8 || b >= 127u8 {
+                            let v: u64 = b.to_u64()
+                            out.push_byte(92u8)
+                            out.push_byte((48u64 + (v / 100u64)).to_u8())
+                            out.push_byte((48u64 + ((v / 10u64) % 10u64)).to_u8())
+                            out.push_byte((48u64 + (v % 10u64)).to_u8())
+                        } else {
+                            out.push_byte(b)
+                        }
+                    }
+                }
+                out.push_byte(34u8)
+            },
+            .NoDefaultAlpn => {},
+            .Port(port) => {
+                out.push_byte(61u8)
+                out.push_u64(port.to_u64())
+            },
+            .Ipv4Hint(ips) => {
+                out.push_byte(61u8)
+                for j in 0u64..ips.len() {
+                    if j > 0u64 { out.push_byte(44u8) }
+                    out.push_str(ips[j].format())
+                }
+            },
+            .Ech(cfg) => {
+                out.push_byte(61u8)
+                out.push_str(std.enc.base64_str(cfg.view_of(), .Standard))
+            },
+            .Ipv6Hint(ips) => {
+                out.push_byte(61u8)
+                for j in 0u64..ips.len() {
+                    if j > 0u64 { out.push_byte(44u8) }
+                    out.push_str(ips[j].format())
+                }
+            },
+            .Unknown(raw) => {
+                out.push_byte(61u8)
+                push_quoted_char_string(raw.view_of(), mut out)
+            },
+        }
+    }
+}
+
+/// Format an `RData` value in canonical RFC 1035 / RFC 3597 zonefile presentation format.
+pub fn format_rdata(rdata: RData) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match rdata {
+        .A(ip) => out.push_str(ip.format()),
+        .Aaaa(ip) => out.push_str(ip.format()),
+        .Ns(n) => out.push_str(n.to_ascii()),
+        .Cname(n) => out.push_str(n.to_ascii()),
+        .Ptr(n) => out.push_str(n.to_ascii()),
+        .Mx(mx) => {
+            out.push_u64(mx.preference.to_u64())
+            out.push_byte(32u8)
+            out.push_str(mx.exchange.to_ascii())
+        },
+        .Txt(txt) => {
+            for i in 0u64..txt.strings.len() {
+                if i > 0u64 { out.push_byte(32u8) }
+                push_quoted_char_string(txt.strings[i].view_of(), mut out)
+            }
+        },
+        .Soa(soa) => {
+            out.push_str(soa.mname.to_ascii())
+            out.push_byte(32u8)
+            out.push_str(soa.rname.to_ascii())
+            out.push_byte(32u8)
+            out.push_u64(soa.serial.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(soa.refresh.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(soa.retry.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(soa.expire.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(soa.minimum.to_u64())
+        },
+        .Srv(srv) => {
+            out.push_u64(srv.priority.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(srv.weight.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(srv.port.to_u64())
+            out.push_byte(32u8)
+            out.push_str(srv.target.to_ascii())
+        },
+        .Caa(caa) => {
+            out.push_u64(caa.flags.to_u64())
+            out.push_byte(32u8)
+            out.push_str(caa.tag)
+            out.push_byte(32u8)
+            push_quoted_char_string(caa.value.view_of(), mut out)
+        },
+        .Naptr(naptr) => {
+            out.push_u64(naptr.order.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(naptr.preference.to_u64())
+            out.push_byte(32u8)
+            push_quoted_char_string(naptr.flags.view_of(), mut out)
+            out.push_byte(32u8)
+            push_quoted_char_string(naptr.services.view_of(), mut out)
+            out.push_byte(32u8)
+            push_quoted_char_string(naptr.regexp.view_of(), mut out)
+            out.push_byte(32u8)
+            out.push_str(naptr.replacement.to_ascii())
+        },
+        .Hinfo(h) => {
+            push_quoted_char_string(h.cpu.view_of(), mut out)
+            out.push_byte(32u8)
+            push_quoted_char_string(h.os.view_of(), mut out)
+        },
+        .Sshfp(s) => {
+            out.push_u64(s.algorithm.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(s.fp_type.to_u64())
+            out.push_byte(32u8)
+            out.push_str(std.enc.hex_str_in(s.fingerprint.view_of(), .Upper))
+        },
+        .Tlsa(t) => {
+            out.push_u64(t.cert_usage.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(t.selector.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(t.matching_type.to_u64())
+            out.push_byte(32u8)
+            out.push_str(std.enc.hex_str_in(t.cert_data.view_of(), .Upper))
+        },
+        .Svcb(svcb) => push_formatted_svcb(svcb, mut out),
+        .Https(https) => push_formatted_svcb(https, mut out),
+        .Opt(opts) => {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            let res: Result<(), DnsError> = try encode_edns_options(opts.view_of(), mut tmp)
+            if res.is_ok() {
+                out.push_str("\\# ")
+                out.push_u64(tmp.len())
+                if !tmp.is_empty() {
+                    out.push_byte(32u8)
+                    out.push_str(std.enc.hex_str(tmp.view_of()))
+                }
+            } else {
+                out.push_str("\\# 0")
+            }
+        },
+        .Dnskey(dk) => {
+            out.push_u64(dk.flags.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(dk.protocol.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(dk.algorithm.to_u64())
+            out.push_byte(32u8)
+            out.push_str(std.enc.base64_str(dk.public_key.view_of(), .Standard))
+        },
+        .Ds(ds) => {
+            out.push_u64(ds.key_tag.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(ds.algorithm.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(ds.digest_type.to_u64())
+            out.push_byte(32u8)
+            out.push_str(std.enc.hex_str_in(ds.digest.view_of(), .Upper))
+        },
+        .Rrsig(sig) => {
+            out.push_str(sig.type_covered.to_str())
+            out.push_byte(32u8)
+            out.push_u64(sig.algorithm.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(sig.labels.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(sig.orig_ttl.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(sig.expiration.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(sig.inception.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(sig.key_tag.to_u64())
+            out.push_byte(32u8)
+            out.push_str(sig.signer_name.to_ascii())
+            out.push_byte(32u8)
+            out.push_str(std.enc.base64_str(sig.signature.view_of(), .Standard))
+        },
+        .Nsec(nsec) => {
+            out.push_str(nsec.next_domain_name.to_ascii())
+            for i in 0u64..nsec.types.len() {
+                out.push_byte(32u8)
+                out.push_str(nsec.types[i].to_str())
+            }
+        },
+        .Nsec3(n3) => {
+            out.push_u64(n3.hash_algorithm.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(n3.flags.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(n3.iterations.to_u64())
+            out.push_byte(32u8)
+            if n3.salt.is_empty() {
+                out.push_byte(45u8)
+            } else {
+                out.push_str(std.enc.hex_str_in(n3.salt.view_of(), .Upper))
+            }
+            out.push_byte(32u8)
+            out.push_str(std.enc.base32_str(n3.next_hashed_owner_name.view_of(), .HexNoPad))
+            for i in 0u64..n3.types.len() {
+                out.push_byte(32u8)
+                out.push_str(n3.types[i].to_str())
+            }
+        },
+        .Nsec3Param(p) => {
+            out.push_u64(p.hash_algorithm.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(p.flags.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(p.iterations.to_u64())
+            out.push_byte(32u8)
+            if p.salt.is_empty() {
+                out.push_byte(45u8)
+            } else {
+                out.push_str(std.enc.hex_str_in(p.salt.view_of(), .Upper))
+            }
+        },
+        .Unknown { data, .. } => {
+            out.push_str("\\# ")
+            out.push_u64(data.len())
+            if !data.is_empty() {
+                out.push_byte(32u8)
+                out.push_str(std.enc.hex_str(data.view_of()))
+            }
+        },
+    }
+    out.to_str() ?? ""
+}
+
+/// Format a single `Record` as one canonical RFC 1035 zonefile line (without trailing newline).
+pub fn format_record(rec: Record) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(rec.name.to_ascii())
+    out.push_byte(9u8)
+    out.push_u64(rec.ttl.to_u64())
+    out.push_byte(9u8)
+    out.push_str(rec.rclass.to_str())
+    out.push_byte(9u8)
+    out.push_str(rec.rtype.to_str())
+    out.push_byte(9u8)
+    out.push_str(format_rdata(rec.rdata))
+    out.to_str() ?? ""
+}
+
+/// Format a `Zone` in canonical RFC 1035 master zonefile presentation format.
+pub fn format_zone(zone: Zone) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if zone.origin is .Some(orig) {
+        out.push_str("$$ORIGIN ")
+        out.push_str(orig.to_ascii())
+        out.push_byte(10u8)
+    }
+    if zone.default_ttl is .Some(ttl) {
+        out.push_str("$$TTL ")
+        out.push_u64(ttl.to_u64())
+        out.push_byte(10u8)
+    }
+    for i in 0u64..zone.records.len() {
+        out.push_str(format_record(zone.records[i]))
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}

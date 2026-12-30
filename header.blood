@@ -1,0 +1,408 @@
+/// RFC 1035 / RFC 4035 / RFC 6891 DNS 12-byte wire header, OpCode, ResponseCode,
+/// and zero-allocation fast-path inspection/validation (`peek_header`, `validate_header`).
+namespace dns_wire
+
+/// Fixed byte size of an RFC 1035 DNS message header.
+pub const DNS_HEADER_LEN: u64 = 12u64
+
+/// Maximum wire size of a DNS message over TCP / EDNS0 (16-bit length prefix).
+pub const DNS_MAX_MESSAGE_LEN: u64 = 65535u64
+
+/// Direction bit (`QR`) of a DNS message header.
+@derive(Copy, Eq, Show)
+pub enum MessageType {
+    /// DNS query (`QR = 0`).
+    Query,
+    /// DNS response (`QR = 1`).
+    Response,
+}
+
+/// 4-bit DNS `OPCODE` field (RFC 1035, RFC 1996, RFC 2136, RFC 8490).
+@derive(Copy, Eq, Show)
+pub enum OpCode {
+    /// Standard query (`0`).
+    Query,
+    /// Inverse query, obsolete (`1`).
+    IQuery,
+    /// Server status request (`2`).
+    Status,
+    /// Zone change notification, RFC 1996 (`4`).
+    Notify,
+    /// Dynamic DNS update, RFC 2136 (`5`).
+    Update,
+    /// DNS Stateful Operations, RFC 8490 (`6`).
+    Dso,
+    /// Unassigned or reserved 4-bit OpCode value.
+    Unknown(u8),
+}
+
+/// Decode a 4-bit OpCode value (`0..=15`).
+pub fn OpCode.from_u8(v: u8) -> OpCode {
+    match v & 0x0Fu8 {
+        0u8 => .Query,
+        1u8 => .IQuery,
+        2u8 => .Status,
+        4u8 => .Notify,
+        5u8 => .Update,
+        6u8 => .Dso,
+        other => .Unknown(other),
+    }
+}
+
+/// Encode an `OpCode` into its 4-bit wire value (`0..=15`).
+pub fn OpCode.to_u8(op: OpCode) -> u8 {
+    match op {
+        .Query => 0u8,
+        .IQuery => 1u8,
+        .Status => 2u8,
+        .Notify => 4u8,
+        .Update => 5u8,
+        .Dso => 6u8,
+        .Unknown(v) => v & 0x0Fu8,
+    }
+}
+
+/// DNS Response Code (`RCODE`), supporting both 4-bit RFC 1035 header codes (`0..=15`)
+/// and 12-bit extended RFC 6891 EDNS0 codes (`16..=4095`).
+@derive(Copy, Eq, Show)
+pub enum ResponseCode {
+    /// `0` — No error condition (RFC 1035).
+    NoError,
+    /// `1` — Format error (RFC 1035).
+    FormErr,
+    /// `2` — Server failure (RFC 1035).
+    ServFail,
+    /// `3` — Non-existent domain (RFC 1035).
+    NxDomain,
+    /// `4` — Not implemented (RFC 1035).
+    NotImp,
+    /// `5` — Query refused (RFC 1035).
+    Refused,
+    /// `6` — Name exists when it should not (RFC 2136).
+    YxDomain,
+    /// `7` — RR Set exists when it should not (RFC 2136).
+    YxRrSet,
+    /// `8` — RR Set that should exist does not (RFC 2136).
+    NxRrSet,
+    /// `9` — Server not authoritative / not authorized (RFC 2136 / RFC 8945).
+    NotAuth,
+    /// `10` — Name not contained in zone (RFC 2136).
+    NotZone,
+    /// `16` — Bad OPT version / TSIG signature failure (RFC 6891 / RFC 8945).
+    BadVers,
+    /// `17` — Key not recognized (RFC 8945).
+    BadKey,
+    /// `18` — Signature out of time window (RFC 8945).
+    BadTime,
+    /// `19` — Bad TKEY mode (RFC 2930).
+    BadMode,
+    /// `20` — Duplicate key name (RFC 2930).
+    BadName,
+    /// `21` — Algorithm not supported (RFC 2930).
+    BadAlg,
+    /// `22` — Bad truncation (RFC 4635).
+    BadTrunc,
+    /// `23` — Bad/missing server cookie (RFC 7873).
+    BadCookie,
+    /// Unassigned, private, or custom response code.
+    Unknown(u16),
+}
+
+/// Convert a 12-bit (or 16-bit) numeric response code to a `ResponseCode`.
+pub fn ResponseCode.from_u16(code: u16) -> ResponseCode {
+    match code {
+        0u16 => .NoError,
+        1u16 => .FormErr,
+        2u16 => .ServFail,
+        3u16 => .NxDomain,
+        4u16 => .NotImp,
+        5u16 => .Refused,
+        6u16 => .YxDomain,
+        7u16 => .YxRrSet,
+        8u16 => .NxRrSet,
+        9u16 => .NotAuth,
+        10u16 => .NotZone,
+        16u16 => .BadVers,
+        17u16 => .BadKey,
+        18u16 => .BadTime,
+        19u16 => .BadMode,
+        20u16 => .BadName,
+        21u16 => .BadAlg,
+        22u16 => .BadTrunc,
+        23u16 => .BadCookie,
+        other => .Unknown(other),
+    }
+}
+
+/// Convert a `ResponseCode` to its numeric value.
+pub fn ResponseCode.to_u16(rc: ResponseCode) -> u16 {
+    match rc {
+        .NoError => 0u16,
+        .FormErr => 1u16,
+        .ServFail => 2u16,
+        .NxDomain => 3u16,
+        .NotImp => 4u16,
+        .Refused => 5u16,
+        .YxDomain => 6u16,
+        .YxRrSet => 7u16,
+        .NxRrSet => 8u16,
+        .NotAuth => 9u16,
+        .NotZone => 10u16,
+        .BadVers => 16u16,
+        .BadKey => 17u16,
+        .BadTime => 18u16,
+        .BadMode => 19u16,
+        .BadName => 20u16,
+        .BadAlg => 21u16,
+        .BadTrunc => 22u16,
+        .BadCookie => 23u16,
+        .Unknown(v) => v,
+    }
+}
+
+/// Return the low 4 bits encoded in the DNS header.
+pub fn ResponseCode.low(rc: ResponseCode) -> u8 {
+    (rc.to_u16() & 0x000Fu16).to_u8()
+}
+
+/// Return the high 8 bits encoded in the EDNS0 OPT TTL field (`EXTENDED-RCODE`).
+pub fn ResponseCode.high(rc: ResponseCode) -> u8 {
+    ((rc.to_u16() & 0x0FF0u16) >> 4u16).to_u8()
+}
+
+/// Construct a `ResponseCode` from the 4-bit header field alone.
+pub fn ResponseCode.from_low(low: u8) -> ResponseCode {
+    ResponseCode.from_u16((low & 0x0Fu8).to_u16())
+}
+
+/// Combine the 8-bit EDNS0 `EXTENDED-RCODE` and 4-bit header `RCODE` into a 12-bit `ResponseCode`.
+pub fn ResponseCode.from_parts(high: u8, low: u8) -> ResponseCode {
+    let combined: u16 = (high.to_u16() << 4u16) | (low & 0x0Fu8).to_u16()
+    ResponseCode.from_u16(combined)
+}
+
+/// Return the standard IANA mnemonic for a `ResponseCode`.
+pub fn ResponseCode.mnemonic(rc: ResponseCode) -> str {
+    match rc {
+        .NoError => "NOERROR",
+        .FormErr => "FORMERR",
+        .ServFail => "SERVFAIL",
+        .NxDomain => "NXDOMAIN",
+        .NotImp => "NOTIMP",
+        .Refused => "REFUSED",
+        .YxDomain => "YXDOMAIN",
+        .YxRrSet => "YXRRSET",
+        .NxRrSet => "NXRRSET",
+        .NotAuth => "NOTAUTH",
+        .NotZone => "NOTZONE",
+        .BadVers => "BADVERS",
+        .BadKey => "BADKEY",
+        .BadTime => "BADTIME",
+        .BadMode => "BADMODE",
+        .BadName => "BADNAME",
+        .BadAlg => "BADALG",
+        .BadTrunc => "BADTRUNC",
+        .BadCookie => "BADCOOKIE",
+        .Unknown(v) => "RCODE${v}",
+    }
+}
+
+/// Decoded 12-byte RFC 1035 DNS message header (plus DNSSEC `AD`/`CD` bits from RFC 4035).
+@derive(Copy, Eq, Show)
+pub struct Header {
+    /// 16-bit transaction identifier.
+    pub id: u16,
+    /// Query (`0`) or Response (`1`).
+    pub qr: MessageType,
+    /// 4-bit operation code.
+    pub opcode: OpCode,
+    /// Authoritative Answer flag.
+    pub aa: bool,
+    /// Truncation flag.
+    pub tc: bool,
+    /// Recursion Desired flag.
+    pub rd: bool,
+    /// Recursion Available flag.
+    pub ra: bool,
+    /// Reserved `Z` bit (must be zero per RFC 1035 §4.1.1; preserved for lossless round-trip).
+    pub z: bool,
+    /// Authentic Data flag (RFC 4035).
+    pub ad: bool,
+    /// Checking Disabled flag (RFC 4035).
+    pub cd: bool,
+    /// Response code (4-bit from header, extended to 12-bit when EDNS0 OPT is merged).
+    pub rcode: ResponseCode,
+    /// Number of entries in the Question section.
+    pub qdcount: u16,
+    /// Number of resource records in the Answer section.
+    pub ancount: u16,
+    /// Number of resource records in the Authority section.
+    pub nscount: u16,
+    /// Number of resource records in the Additional section.
+    pub arcount: u16,
+}
+
+/// Construct a default standard DNS query header (`QR=Query`, `OPCODE=Query`, `NOERROR`).
+pub fn Header.new_query(id: u16, rd: bool) -> Header {
+    Header {
+        id,
+        qr: .Query,
+        opcode: .Query,
+        aa: false,
+        tc: false,
+        rd,
+        ra: false,
+        z: false,
+        ad: false,
+        cd: false,
+        rcode: .NoError,
+        qdcount: 0u16,
+        ancount: 0u16,
+        nscount: 0u16,
+        arcount: 0u16,
+    }
+}
+
+/// Construct a response header template from a request header per RFC 6895 §2
+/// (copies `id`, `opcode`, `rd`, and `cd`).
+pub fn Header.response_from(req: Header) -> Header {
+    Header {
+        id: req.id,
+        qr: .Response,
+        opcode: req.opcode,
+        aa: false,
+        tc: false,
+        rd: req.rd,
+        ra: false,
+        z: false,
+        ad: false,
+        cd: req.cd,
+        rcode: .NoError,
+        qdcount: 0u16,
+        ancount: 0u16,
+        nscount: 0u16,
+        arcount: 0u16,
+    }
+}
+
+/// Merge the high 8 bits from an EDNS0 OPT record into the header's `rcode`.
+pub fn Header.with_extended_rcode(h: Header, extended_high: u8) -> Header {
+    let merged: ResponseCode = ResponseCode.from_parts(extended_high, h.rcode.low())
+    Header { rcode: merged, ..h }
+}
+
+/// Zero-allocation fast-path decoder for the 12-byte DNS wire header.
+/// Executes strictly in registers/stack with `0` heap allocations.
+pub fn peek_header(packet: [u8]) -> Header fails { DnsError } {
+    if packet.len() == 0u64 {
+        fail .Empty
+    }
+    if packet.len() < DNS_HEADER_LEN {
+        fail .Truncated { at: packet.len(), needed: DNS_HEADER_LEN - packet.len() }
+    }
+    let id: u16 = std.bytes.load_u16_be(packet, 0u64)
+    let f1: u8 = packet[2u64]
+    let f2: u8 = packet[3u64]
+    let qr: MessageType = if (f1 & 0x80u8) != 0u8 { .Response } else { .Query }
+    let opcode: OpCode = OpCode.from_u8((f1 >> 3u8) & 0x0Fu8)
+    let aa: bool = (f1 & 0x04u8) != 0u8
+    let tc: bool = (f1 & 0x02u8) != 0u8
+    let rd: bool = (f1 & 0x01u8) != 0u8
+    let ra: bool = (f2 & 0x80u8) != 0u8
+    let z: bool = (f2 & 0x40u8) != 0u8
+    let ad: bool = (f2 & 0x20u8) != 0u8
+    let cd: bool = (f2 & 0x10u8) != 0u8
+    let rcode: ResponseCode = ResponseCode.from_low(f2 & 0x0Fu8)
+    let qdcount: u16 = std.bytes.load_u16_be(packet, 4u64)
+    let ancount: u16 = std.bytes.load_u16_be(packet, 6u64)
+    let nscount: u16 = std.bytes.load_u16_be(packet, 8u64)
+    let arcount: u16 = std.bytes.load_u16_be(packet, 10u64)
+    Header { id, qr, opcode, aa, tc, rd, ra, z, ad, cd, rcode, qdcount, ancount, nscount, arcount }
+}
+
+/// Zero-allocation structural header validation on a raw DNS packet buffer.
+/// Verifies that the buffer contains a complete 12-byte header, fits within the 65535-byte
+/// DNS wire ceiling, and has enough trailing bytes for the declared minimum section footprint
+/// (at least 5 bytes per Question and 11 bytes per Resource Record unless `TC` is set).
+pub fn validate_header(packet: [u8]) -> bool {
+    let n: u64 = packet.len()
+    if n < DNS_HEADER_LEN || n > DNS_MAX_MESSAGE_LEN {
+        return false
+    }
+    let f1: u8 = packet[2u64]
+    let tc: bool = (f1 & 0x02u8) != 0u8
+    if tc {
+        return true
+    }
+    let qd: u64 = std.bytes.load_u16_be(packet, 4u64).to_u64()
+    let an: u64 = std.bytes.load_u16_be(packet, 6u64).to_u64()
+    let ns: u64 = std.bytes.load_u16_be(packet, 8u64).to_u64()
+    let ar: u64 = std.bytes.load_u16_be(packet, 10u64).to_u64()
+    let rr_total: u64 = an + ns + ar
+    // Minimum valid wire sizes: root name (1B) + qtype (2B) + qclass (2B) = 5B per question;
+    // root name (1B) + type (2B) + class (2B) + ttl (4B) + rdlen (2B) = 11B per RR.
+    let min_body: u64 = qd * 5u64 + rr_total * 11u64
+    let body_len: u64 = n - DNS_HEADER_LEN
+    body_len >= min_body
+}
+
+/// Zero-allocation encoder writing a 12-byte DNS header into `out[0..12]`.
+pub fn encode_header_into(h: Header, mut out: [u8]) -> u64 fails { DnsError } {
+    if out.len() < DNS_HEADER_LEN {
+        fail .BufferTooSmall { needed: DNS_HEADER_LEN, available: out.len() }
+    }
+    out[0u64] = (h.id >> 8u16).to_u8()
+    out[1u64] = (h.id & 0xFFu16).to_u8()
+
+    let f1: u8 = (if h.qr is .Response { 0x80u8 } else { 0u8 })
+        | (h.opcode.to_u8() << 3u8)
+        | (if h.aa { 0x04u8 } else { 0u8 })
+        | (if h.tc { 0x02u8 } else { 0u8 })
+        | (if h.rd { 0x01u8 } else { 0u8 })
+    out[2u64] = f1
+
+    let f2: u8 = (if h.ra { 0x80u8 } else { 0u8 })
+        | (if h.z { 0x40u8 } else { 0u8 })
+        | (if h.ad { 0x20u8 } else { 0u8 })
+        | (if h.cd { 0x10u8 } else { 0u8 })
+        | h.rcode.low()
+    out[3u64] = f2
+
+    out[4u64] = (h.qdcount >> 8u16).to_u8()
+    out[5u64] = (h.qdcount & 0xFFu16).to_u8()
+    out[6u64] = (h.ancount >> 8u16).to_u8()
+    out[7u64] = (h.ancount & 0xFFu16).to_u8()
+    out[8u64] = (h.nscount >> 8u16).to_u8()
+    out[9u64] = (h.nscount & 0xFFu16).to_u8()
+    out[10u64] = (h.arcount >> 8u16).to_u8()
+    out[11u64] = (h.arcount & 0xFFu16).to_u8()
+    DNS_HEADER_LEN
+}
+
+/// Append a 12-byte DNS header to a `std.bytes.Bytes` buffer.
+pub fn push_header(h: Header, mut out: std.bytes.Bytes) {
+    out.push_u16_be(h.id)
+    let f1: u8 = (if h.qr is .Response { 0x80u8 } else { 0u8 })
+        | (h.opcode.to_u8() << 3u8)
+        | (if h.aa { 0x04u8 } else { 0u8 })
+        | (if h.tc { 0x02u8 } else { 0u8 })
+        | (if h.rd { 0x01u8 } else { 0u8 })
+    out.push_byte(f1)
+    let f2: u8 = (if h.ra { 0x80u8 } else { 0u8 })
+        | (if h.z { 0x40u8 } else { 0u8 })
+        | (if h.ad { 0x20u8 } else { 0u8 })
+        | (if h.cd { 0x10u8 } else { 0u8 })
+        | h.rcode.low()
+    out.push_byte(f2)
+    out.push_u16_be(h.qdcount)
+    out.push_u16_be(h.ancount)
+    out.push_u16_be(h.nscount)
+    out.push_u16_be(h.arcount)
+}
+
+/// Encode a 12-byte DNS header into a newly allocated `Vec<u8>`.
+pub fn encode_header(h: Header) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DNS_HEADER_LEN)
+    push_header(h, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}

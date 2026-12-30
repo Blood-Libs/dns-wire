@@ -1,0 +1,84 @@
+/// RFC 1035 master zonefile parser and canonical formatter tests:
+/// `$ORIGIN`, `$TTL`, `@`, relative/absolute names, comments, multi-line `(...)`,
+/// TTL shorthands, escapes, all RR types, RFC 3597 `TYPEnnn \# len hex`, and lossless round-trips.
+namespace dns_wire
+
+test "zone: TTL shorthand parsing and overflow rejection" {
+    assert parse_ttl("0")? == 0u32
+    assert parse_ttl("300")? == 300u32
+    assert parse_ttl("45s")? == 45u32
+    assert parse_ttl("5m")? == 300u32
+    assert parse_ttl("2h30m")? == 9000u32
+    assert parse_ttl("1d")? == 86400u32
+    assert parse_ttl("1w")? == 604800u32
+    assert parse_ttl("1W2D3H4M5S")? == 788645u32
+    assert (try parse_ttl("")) is .Err(.InvalidTtl { .. })
+    assert (try parse_ttl("10x")) is .Err(.InvalidTtl { .. })
+    assert (try parse_ttl("99999999999")) is .Err(.InvalidTtl { .. })
+}
+
+test "zone: full master zonefile with directives, multiline SOA, inheritance, escapes, RFC 3597, and round-trip" {
+    let sample: str = "; Comprehensive RFC 1035 master zonefile\n$$ORIGIN example.com.\n$$TTL 1h\n\n@ IN SOA ns1.example.com. hostmaster.example.com. (\n    2026123001 ; serial\n    2h         ; refresh\n    15m        ; retry\n    2w         ; expire\n    5m )       ; minimum\n\n    IN NS ns1\n    IN NS ns2.example.com.\n    300 IN A 192.0.2.10\n    IN 600 AAAA 2001:db8::10\n    IN MX 10 mail\n    IN TXT \"v=spf1 include:_spf.example.com\" \" -all\"\n    IN TXT \"quote=\\\"ok\\\" slash=\\\\ nul=\\000\"\n    IN CAA 128 issue \"letsencrypt.org\"\n\nns1 A 192.0.2.1\nwww CNAME @\n_https._tcp SRV 10 20 443 www\n10.2.0.192.in-addr.arpa. 1d IN PTR www.example.com.\nhost HINFO \"x86_64\" \"Linux 6.12\"\nssh SSHFP 4 2 0123456789ABCDEF\n_443._tcp.www TLSA 3 1 1 AABBCCDDEEFF\nsip NAPTR 100 10 \"S\" \"SIP+D2U\" \"\" _sip._udp.example.com.\nsub DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n@ DNSKEY 256 3 13 ( aGVs bG8= )\n@ RRSIG A 13 2 3600 20270101000000 20260101000000 12345 @ aGVsbG8=\n@ NSEC mail.example.com. A NS SOA MX TXT AAAA RRSIG NSEC DNSKEY TYPE1234\n0p9mhaveqvm6t7vbl5lop2u3t2rp3tom NSEC3 1 0 12 AABB 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG\n@ NSEC3PARAM 1 0 12 -\n@ HTTPS 1 . alpn=\"h2,h3\" port=443 ipv4hint=192.0.2.10\ncustom TYPE1234 \\# 4 deadbeef\nrawip A \\# 4 c000022a\n"
+
+    let z: Zone = parse_zone(sample, .None)?
+    assert z.origin == .Some(Name.parse("example.com.")?)
+    assert z.default_ttl == .Some(3600u32)
+    assert z.records.len() == 26u64
+
+    // Check SOA multiline + TTL shorthands
+    assert z.records[0u64].name == Name.parse("example.com.")?
+    assert z.records[0u64].ttl == 3600u32
+    assert z.records[0u64].rdata == .Soa(SoaData {
+        mname: Name.parse("ns1.example.com.")?,
+        rname: Name.parse("hostmaster.example.com.")?,
+        serial: 2026123001u32,
+        refresh: 7200u32,
+        retry: 900u32,
+        expire: 1209600u32,
+        minimum: 300u32,
+    })
+
+    // Owner inheritance + relative NS resolution
+    assert z.records[1u64].name == Name.parse("example.com.")?
+    assert z.records[1u64].rdata == .Ns(Name.parse("ns1.example.com.")?)
+
+    // Both "300 IN A" and "IN 600 AAAA" parsed properly
+    assert z.records[3u64].ttl == 300u32
+    assert z.records[3u64].rdata == .A(Ipv4Addr.new(192u8, 0u8, 2u8, 10u8))
+    assert z.records[4u64].ttl == 600u32
+    assert z.records[4u64].rdata == .Aaaa(Ipv6Addr.parse("2001:db8::10")?)
+
+    // TXT multi-string & escapes (\000, \", \\)
+    let .Txt(t_multi) = z.records[6u64].rdata else { assert false; return }
+    assert t_multi.strings.len() == 2u64
+    let .Txt(t_esc) = z.records[7u64].rdata else { assert false; return }
+    assert t_esc.strings.len() == 1u64
+    assert t_esc.strings[0u64][t_esc.strings[0u64].len() - 1u64] == 0u8
+
+    // RRSIG YYYYMMDDHHmmSS parsed to exact Unix epoch (2026-01-01T00:00:00Z = 1767225600)
+    let .Rrsig(sig) = z.records[19u64].rdata else { assert false; return }
+    assert sig.inception == 1767225600u32
+    assert sig.expiration == 1798761600u32
+    assert sig.signer_name == Name.parse("example.com.")?
+
+    // RFC 3597 generic syntax for Unknown TYPE1234 and known A record
+    assert z.records[24u64].rtype == .Unknown(1234u16)
+    assert z.records[24u64].rdata == .Unknown { rtype: 1234u16, data: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] }
+    assert z.records[25u64].rtype == .A
+    assert z.records[25u64].rdata == .A(Ipv4Addr.new(192u8, 0u8, 2u8, 42u8))
+
+    // Canonical format -> re-parse round-trip MUST be 100% identical!
+    let formatted: str = format_zone(z)
+    let reparsed: Zone = parse_zone(formatted, .None)?
+    assert reparsed == z
+    assert format_zone(reparsed) == formatted
+}
+
+test "zone: error diagnostics (missing origin, unclosed parens, $INCLUDE, bad DNSKEY protocol)" {
+    assert (try parse_zone("@ IN A 1.2.3.4\n", .None)) is .Err(.MissingOrigin { line: 1u64 })
+    assert (try parse_zone("www IN A 1.2.3.4\n", .None)) is .Err(.MissingOrigin { line: 1u64 })
+    assert (try parse_zone("a.com. IN SOA ( ns1.a.com. host.a.com. 1 2 3 4 5\n", .None)) is .Err(.ZoneSyntax { .. })
+    assert (try parse_zone("$$INCLUDE other.zone\n", .None)) is .Err(.UnsupportedDirective { line: 1u64 })
+    assert (try parse_zone("a.com. 60 IN DNSKEY 256 2 8 aGVsbG8=\n", .None)) is .Err(.InvalidDnskeyProtocol { protocol: 2u8 })
+    assert (try parse_zone("a.com. 60 IN TXT \"unterminated\n", .None)) is .Err(.ZoneSyntax { .. })
+}

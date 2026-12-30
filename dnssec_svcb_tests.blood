@@ -1,0 +1,273 @@
+/// DNSSEC (RFC 4034 / RFC 5155) and SVCB/HTTPS (RFC 9460) conformance tests
+/// using official RFC 4034 §4.3, Appendix B, IANA Root KSK-2017, and RFC 9460 Appendix D vectors.
+namespace dns_wire
+
+test "dnssec: RFC 4034 Appendix B key_tag vectors and real IANA Root KSK-2017 (20326)" {
+    // Upstream hickory-dns calculate_key_tag_checksum vectors
+    assert calculate_key_tag_bytes([]) == 0u16
+    assert calculate_key_tag_bytes([0u8, 0u8, 0u8, 0u8]) == 0u16
+    assert calculate_key_tag_bytes([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]) == 0xFFFFu16
+    assert calculate_key_tag_bytes([1u8, 0u8, 0u8, 0u8]) == 0x0100u16
+    assert calculate_key_tag_bytes([0u8, 1u8, 0u8, 0u8]) == 0x0001u16
+    assert calculate_key_tag_bytes([0u8, 0u8, 1u8, 0u8]) == 0x0100u16
+    assert calculate_key_tag_bytes("The quick brown fox jumps over the lazy dog") == 0x8D5Bu16
+
+    // Real IANA Root Zone KSK-2017 (key_tag MUST be 20326!)
+    let ksk_zone: str = ". 172800 IN DNSKEY 257 3 8 ( AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3 +/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kv ArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF 0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+e oZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfd RUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwN R1AkUTV74bU= )\n"
+    let z: Zone = parse_zone(ksk_zone, .Some(Name.root()))?
+    assert z.records.len() == 1u64
+    let .Dnskey(ksk) = z.records[0u64].rdata else { assert false; return }
+    assert ksk.is_ksk()
+    assert ksk.is_zone_key()
+    assert ksk.is_sep()
+    assert !ksk.is_revoked()
+    assert ksk.key_tag() == 20326u16
+
+    // RFC 4034 Appendix B.1 special case: Algorithm 1 (RSA/MD5) uses public_key[len-3..len-1]
+    let alg1: DnskeyData = DnskeyData {
+        flags: 256u16,
+        protocol: 3u8,
+        algorithm: 1u8,
+        public_key: [0x01u8, 0x02u8, 0x12u8, 0x34u8, 0x99u8],
+    }
+    assert alg1.key_tag() == 0x1234u16
+
+    // Protocol != 3 rejected on wire decode
+    let bad_dk: [u8; 6] = [0x01u8, 0x00u8, 0x02u8, 0x08u8, 0xAAu8, 0xBBu8]
+    let r_bad: Result<RData, DnsError> = try decode_rdata(bad_dk, .Dnskey, 0u64, 6u64)
+    assert r_bad is .Err(.InvalidDnskeyProtocol { protocol: 2u8 })
+}
+
+test "dnssec: RFC 4034 §4.3 exact NSEC Type Bit Maps wire vector + DS/RRSIG/NSEC3/NSEC3PARAM" {
+    // Official RFC 4034 §4.3 NSEC RDATA wire vector:
+    // host.example.com. with [A(1), MX(15), RRSIG(46), NSEC(47), TYPE1234(0x04D2)]
+    let rfc_bytes: Vec<u8> = [
+        4u8, 104u8, 111u8, 115u8, 116u8,
+        7u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8,
+        3u8, 99u8, 111u8, 109u8, 0u8,
+        0x00u8, 0x06u8, 0x40u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8,
+        0x04u8, 0x1Bu8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x20u8,
+    ]
+    let expected: NsecData = NsecData {
+        next_domain_name: Name.parse("host.example.com.")?,
+        types: [.A, .Mx, .Rrsig, .Nsec, .Unknown(1234u16)],
+    }
+
+    // Encode and compare byte-for-byte with RFC 4034 §4.3
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let comp: NameCompressor = NameCompressor.new()
+    encode_rdata(.Nsec(expected.clone()), mut out, mut comp, true)?
+    assert out.view_of() == rfc_bytes.view_of()
+
+    // Decode RFC bytes back to exact NsecData
+    let decoded: RData = decode_rdata(rfc_bytes.view_of(), .Nsec, 0u64, rfc_bytes.len())?
+    assert decoded == .Nsec(expected)
+
+    // Invalid NSEC bitmaps rejected: trailing zero, length 0, length 33, out-of-order window
+    assert (try decode_type_bitmaps([0u8, 2u8, 0x40u8, 0x00u8], 0u64)) is .Err(.InvalidNsecBitmap { .. })
+    assert (try decode_type_bitmaps([0u8, 0u8], 0u64)) is .Err(.InvalidNsecBitmap { .. })
+    assert (try decode_type_bitmaps([0u8, 33u8], 0u64)) is .Err(.InvalidNsecBitmap { .. })
+    assert (try decode_type_bitmaps([2u8, 1u8, 0x80u8, 1u8, 1u8, 0x80u8], 0u64)) is .Err(.InvalidNsecBitmap { .. })
+
+    // Full DNSSEC message round-trip with DS, RRSIG, NSEC3, NSEC3PARAM
+    let apex: Name = Name.parse("example.com.")?
+    let recs: Vec<Record> = [
+        Record {
+            name: apex.clone(),
+            rtype: .Ds,
+            rclass: .In,
+            ttl: 3600u32,
+            rdata: .Ds(DsData { key_tag: 20326u16, algorithm: 8u8, digest_type: 2u8, digest: [0xE0u8, 0x6Du8, 0x44u8, 0xB8u8] }),
+        },
+        Record {
+            name: apex.clone(),
+            rtype: .Rrsig,
+            rclass: .In,
+            ttl: 3600u32,
+            rdata: .Rrsig(RrsigData {
+                type_covered: .A,
+                algorithm: 13u8,
+                labels: 2u8,
+                orig_ttl: 3600u32,
+                expiration: 1800000000u32,
+                inception: 1790000000u32,
+                key_tag: 12345u16,
+                signer_name: apex.clone(),
+                signature: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+            }),
+        },
+        Record {
+            name: Name.parse("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com.")?,
+            rtype: .Nsec3,
+            rclass: .In,
+            ttl: 3600u32,
+            rdata: .Nsec3(Nsec3Data {
+                hash_algorithm: 1u8,
+                flags: 1u8,
+                iterations: 12u16,
+                salt: [0xAAu8, 0xBBu8],
+                next_hashed_owner_name: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8],
+                types: [.A, .Ns, .Soa, .Mx, .Txt, .Aaaa, .Rrsig, .Dnskey, .Nsec3Param],
+            }),
+        },
+        Record {
+            name: apex.clone(),
+            rtype: .Nsec3Param,
+            rclass: .In,
+            ttl: 3600u32,
+            rdata: .Nsec3Param(Nsec3ParamData {
+                hash_algorithm: 1u8,
+                flags: 0u8,
+                iterations: 12u16,
+                salt: [0xAAu8, 0xBBu8],
+            }),
+        },
+    ]
+    let msg: Message = Message {
+        header: Header { qr: .Response, aa: true, ad: true, qdcount: 1u16, ancount: 4u16, arcount: 1u16, ..Header.new_query(0x5555u16, true) },
+        questions: [Question { name: apex, qtype: .Dnskey, qclass: .In }],
+        answers: recs,
+        authorities: Vec.new<Record>(),
+        additionals: Vec.new<Record>(),
+        edns: .Some(Edns.new(1232u16, true)),
+    }
+    let w_comp: Vec<u8> = encode_message(msg, true)?
+    let w_raw: Vec<u8> = encode_message(msg, false)?
+    assert decode_message(w_comp.view_of())? == msg
+    assert decode_message(w_raw.view_of())? == msg
+}
+
+test "svcb/https: RFC 9460 Appendix D official test vectors and Cloudflare HTTPS record" {
+    // Figure 2 (D.1): AliasMode HTTPS
+    let z1: Zone = parse_zone("example.com. 42 IN HTTPS 0 foo.example.com.\n", .None)?
+    assert z1.records[0u64].rdata == .Https(SvcbData {
+        priority: 0u16,
+        target: Name.parse("foo.example.com.")?,
+        params: Vec.new<SvcParam>(),
+    })
+
+    // Figure 3 (D.2): ServiceMode TargetName "."
+    let z2: Zone = parse_zone("example.com. 42 IN SVCB 1 .\n", .None)?
+    assert z2.records[0u64].rdata == .Svcb(SvcbData {
+        priority: 1u16,
+        target: Name.root(),
+        params: Vec.new<SvcParam>(),
+    })
+
+    // Figure 4: Port
+    let z3: Zone = parse_zone("example.com. 42 IN SVCB 16 foo.example.com. port=53\n", .None)?
+    assert z3.records[0u64].rdata == .Svcb(SvcbData {
+        priority: 16u16,
+        target: Name.parse("foo.example.com.")?,
+        params: [SvcParam { key: .Port, value: .Port(53u16) }],
+    })
+
+    // Figure 5 & 6: Generic key667 unquoted and decimal escape \210 (0xD2)
+    let z4: Zone = parse_zone("example.com. 42 IN SVCB 1 foo.example.com. key667=\"hello\\210qoo\"\n", .None)?
+    assert z4.records[0u64].rdata == .Svcb(SvcbData {
+        priority: 1u16,
+        target: Name.parse("foo.example.com.")?,
+        params: [SvcParam {
+            key: .Unknown(667u16),
+            value: .Unknown([104u8, 101u8, 108u8, 108u8, 111u8, 210u8, 113u8, 111u8, 111u8]),
+        }],
+    })
+
+    // Figure 7 & 8: IPv6 hints including embedded IPv4 syntax
+    let z5: Zone = parse_zone("example.com. 42 IN SVCB 1 example.com. (ipv6hint=\"2001:db8::1,2001:db8:122:344::192.0.2.33\")\n", .None)?
+    let .Svcb(s5) = z5.records[0u64].rdata else { assert false; return }
+    assert s5.params.len() == 1u64
+    assert s5.params[0u64].value == .Ipv6Hint([
+        Ipv6Addr.new(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16),
+        Ipv6Addr.new(0x2001u16, 0x0DB8u16, 0x0122u16, 0x0344u16, 0u16, 0u16, 0xC000u16, 0x0221u16),
+    ])
+
+    // Figure 9: Arbitrary presentation order sorted strictly in wire format + mandatory validated
+    let z6: Zone = parse_zone("example.com. 42 IN SVCB 16 foo.example.org. (alpn=h2,h3-19 mandatory=ipv4hint,alpn ipv4hint=192.0.2.1)\n", .None)?
+    let .Svcb(s6) = z6.records[0u64].rdata else { assert false; return }
+    assert s6.params.len() == 3u64
+    assert s6.params[0u64].key == .Mandatory
+    assert s6.params[0u64].value == .Mandatory([.Alpn, .Ipv4Hint])
+    assert s6.params[1u64].key == .Alpn
+    assert s6.params[2u64].key == .Ipv4Hint
+
+    // Figure 10: Escaped backslash and escaped comma in ALPN (both quoted and \092 forms!)
+    let z7a: Zone = parse_zone("example.com. 42 IN SVCB 16 foo.example.org. alpn=\"f\\\\\\\\oo\\\\,bar,h2\"\n", .None)?
+    let z7b: Zone = parse_zone("example.com. 42 IN SVCB 16 foo.example.org. alpn=f\\\\\\092oo\\092,bar,h2\n", .None)?
+    assert z7a.records[0u64].rdata == z7b.records[0u64].rdata
+    let .Svcb(s7) = z7a.records[0u64].rdata else { assert false; return }
+    assert s7.params[0u64].value == .Alpn([
+        [102u8, 92u8, 111u8, 111u8, 44u8, 98u8, 97u8, 114u8], // f\oo,bar
+        [104u8, 50u8], // h2
+    ])
+    // Zone format -> re-parse round-trip preserves exact escaped ALPN!
+    let fmt7: str = format_zone(z7a)
+    assert parse_zone(fmt7, .None)?.records[0u64] == z7a.records[0u64]
+
+    // Real Cloudflare HTTPS record with alpn + ipv4hint + ech + ipv6hint + no-default-alpn
+    let cf: str = "crypto.cloudflare.com. 1664 IN HTTPS 1 . alpn=\"http/1.1,h2\" no-default-alpn ipv4hint=162.159.137.85,162.159.138.85 ech=AEX+DQBBtgAgACBMmGJQR02doup+5VPMjYpe5HQQ/bpntFCxDa8LT2PLAgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA= ipv6hint=2606:4700:7::a29f:8955,2606:4700:7::a29f:8a5\n"
+    let zcf: Zone = parse_zone(cf, .None)?
+    let cf_msg: Message = Message {
+        header: Header { qr: .Response, qdcount: 1u16, ancount: 1u16, ..Header.new_query(0xCAFEu16, true) },
+        questions: [Question { name: Name.parse("crypto.cloudflare.com.")?, qtype: .Https, qclass: .In }],
+        answers: zcf.records.clone(),
+        authorities: Vec.new<Record>(),
+        additionals: Vec.new<Record>(),
+        edns: .None,
+    }
+    let cf_wire: Vec<u8> = encode_message(cf_msg, true)?
+    assert decode_message(cf_wire.view_of())? == cf_msg
+    assert parse_zone(format_zone(zcf), .None)? == zcf
+}
+
+test "svcb/https: RFC 9460 negative validation cases (out-of-order, duplicates, mandatory, compressed target)" {
+    // Out-of-order SvcParamKeys on wire: Port(3) before Alpn(1)
+    let bad_order: [u8; 17] = [
+        0u8, 1u8, 0u8, // priority=1, target="."
+        0u8, 3u8, 0u8, 2u8, 0x01u8, 0xBBu8, // port=443
+        0u8, 1u8, 0u8, 3u8, 2u8, 104u8, 50u8, // alpn=h2
+        0u8,
+    ]
+    assert (try decode_svcb_data(bad_order, 0u64, 16u64)) is .Err(.SvcParamsOutOfOrder { .. })
+
+    // Duplicate SvcParamKey on wire: Port(3) twice
+    let dup_key: [u8; 15] = [
+        0u8, 1u8, 0u8,
+        0u8, 3u8, 0u8, 2u8, 0u8, 80u8,
+        0u8, 3u8, 0u8, 2u8, 0x01u8, 0xBBu8,
+    ]
+    assert (try decode_svcb_data(dup_key, 0u64, 15u64)) is .Err(.DuplicateSvcParam { key: 3u16 })
+
+    // Compressed TargetName rejected per RFC 9460 §2.2
+    let comp_tgt: [u8; 4] = [0u8, 1u8, 0xC0u8, 0x0Cu8]
+    assert (try decode_svcb_data(comp_tgt, 0u64, 4u64)) is .Err(.InvalidLabelType { .. })
+
+    // Non-empty no-default-alpn rejected
+    let bad_nda: [u8; 8] = [0u8, 1u8, 0u8, 0u8, 2u8, 0u8, 1u8, 0u8]
+    assert (try decode_svcb_data(bad_nda, 0u64, 8u64)) is .Err(.InvalidSvcParam { .. })
+
+    // Port with 3 bytes rejected
+    let bad_port: [u8; 10] = [0u8, 1u8, 0u8, 0u8, 3u8, 0u8, 3u8, 0u8, 80u8, 0u8]
+    assert (try decode_svcb_data(bad_port, 0u64, 10u64)) is .Err(.InvalidSvcParam { .. })
+
+    // Empty ipv4hint rejected
+    let bad_v4: [u8; 7] = [0u8, 1u8, 0u8, 0u8, 4u8, 0u8, 0u8]
+    assert (try decode_svcb_data(bad_v4, 0u64, 7u64)) is .Err(.InvalidSvcParam { .. })
+
+    // Zonefile mandatory validation failures (from hickory-dns issue #4089)
+    assert (try parse_zone("a.com. 60 IN SVCB 1 . mandatory=alpn,alpn alpn=h2\n", .None)) is .Err(.InvalidSvcParam { .. })
+    assert (try parse_zone("a.com. 60 IN SVCB 1 . mandatory=mandatory,alpn alpn=h2\n", .None)) is .Err(.InvalidSvcParam { .. })
+    assert (try parse_zone("a.com. 60 IN SVCB 1 . mandatory=ipv4hint alpn=h2\n", .None)) is .Err(.InvalidSvcParam { .. })
+
+    // Upstream hickory-dns fuzz crash regression packet (must return Err, never trap)
+    let fuzz_pkt: [u8; 34] = [
+        255u8, 121u8, 0u8, 0u8, 0u8, 0u8, 40u8, 255u8, 255u8, 160u8, 160u8, 0u8, 0u8, 0u8, 64u8, 0u8, 1u8, 255u8, 158u8,
+        0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 7u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert (try decode_message(fuzz_pkt)).is_err()
+}

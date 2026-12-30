@@ -1,0 +1,338 @@
+/// DNS Message (`Question`, `Record`, `Message`) wire-format codec,
+/// RFC 1035 §4.2.2 TCP 16-bit length-prefixed framing, and RFC 8484 DoH helpers.
+namespace dns_wire
+
+/// A DNS Question section entry (RFC 1035 §4.1.2).
+@derive(Eq, Show)
+pub struct Question {
+    pub name: Name,
+    pub qtype: RecordType,
+    pub qclass: RecordClass,
+}
+
+/// A DNS Resource Record (RFC 1035 §4.1.3).
+@derive(Eq, Show)
+pub struct Record {
+    pub name: Name,
+    pub rtype: RecordType,
+    pub rclass: RecordClass,
+    pub ttl: u32,
+    pub rdata: RData,
+}
+
+/// A complete decoded or constructed DNS message (RFC 1035 + RFC 6891 EDNS0).
+///
+/// When an EDNS(0) OPT pseudo-record is present in the Additional section on the wire,
+/// `decode_message` extracts it into `edns` (leaving `additionals` containing only real RRs)
+/// and merges its 8-bit `extended_rcode` into `header.rcode` to produce the full 12-bit RCODE.
+/// Conversely, `encode_message` appends the OPT pseudo-record to the Additional section when
+/// `edns` is `.Some(...)` and synchronizes the header's `arcount` and extended RCODE.
+@derive(Eq, Show)
+pub struct Message {
+    pub header: Header,
+    pub questions: Vec<Question>,
+    pub answers: Vec<Record>,
+    pub authorities: Vec<Record>,
+    pub additionals: Vec<Record>,
+    pub edns: Option<Edns>,
+}
+
+/// Construct a standard DNS query message (`RD = true`, `OPCODE = Query`) for `(name, qtype, IN)`.
+pub fn Message.query(id: u16, move name: Name, qtype: RecordType) -> Message {
+    let hdr: Header = Header { qdcount: 1u16, ..Header.new_query(id, true) }
+    let questions: Vec<Question> = Vec.with_capacity<Question>(1u64)
+    questions.push(Question { name, qtype, qclass: .In })
+    Message {
+        header: hdr,
+        questions,
+        answers: Vec.new<Record>(),
+        authorities: Vec.new<Record>(),
+        additionals: Vec.new<Record>(),
+        edns: .None,
+    }
+}
+
+/// Decode a single `Record` from `packet` at byte offset `start`, returning `(Record, next_offset)`.
+priv fn decode_record_at(packet: [u8], start: u64, allow_opt: bool) -> (Record, u64) fails { DnsError } {
+    let np: (Name, u64) = decode_name_at(packet, start)?
+    let pos: u64 = np.1
+    if pos + 10u64 > packet.len() {
+        fail .Truncated { at: packet.len(), needed: pos + 10u64 - packet.len() }
+    }
+    let rtype_u16: u16 = std.bytes.load_u16_be(packet, pos)
+    let rclass_u16: u16 = std.bytes.load_u16_be(packet, pos + 2u64)
+    let ttl: u32 = std.bytes.load_u32_be(packet, pos + 4u64)
+    let rdlen: u64 = std.bytes.load_u16_be(packet, pos + 8u64).to_u64()
+    let rdata_start: u64 = pos + 10u64
+    let rdata_end: u64 = rdata_start + rdlen
+    if rdata_end > packet.len() {
+        fail .Truncated { at: packet.len(), needed: rdata_end - packet.len() }
+    }
+    let rtype: RecordType = RecordType.from_u16(rtype_u16)
+    if rtype is .Opt && !allow_opt {
+        fail .InvalidEdns { at: start }
+    }
+    let rclass: RecordClass = RecordClass.from_u16(rclass_u16)
+    let rdata: RData = decode_rdata(packet, rtype, rdata_start, rdlen)?
+    (Record { name: np.0, rtype, rclass, ttl, rdata }, rdata_end)
+}
+
+/// Decode a complete DNS wire-format message from `packet`.
+pub fn decode_message(packet: [u8]) -> Message fails { DnsError } {
+    let header: Header = peek_header(packet)?
+    let pos: u64 = DNS_HEADER_LEN
+
+    // 1. Question section
+    let qd: u64 = header.qdcount.to_u64()
+    let questions: Vec<Question> = Vec.with_capacity<Question>(if qd < 32u64 { qd } else { 32u64 })
+    for _ in 0u64..qd {
+        let np: (Name, u64) = decode_name_at(packet, pos)?
+        let qpos: u64 = np.1
+        if qpos + 4u64 > packet.len() {
+            fail .Truncated { at: packet.len(), needed: qpos + 4u64 - packet.len() }
+        }
+        let qtype: RecordType = RecordType.from_u16(std.bytes.load_u16_be(packet, qpos))
+        let qclass: RecordClass = RecordClass.from_u16(std.bytes.load_u16_be(packet, qpos + 2u64))
+        questions.push(Question { name: np.0, qtype, qclass })
+        pos = qpos + 4u64
+    }
+
+    // 2. Answer section
+    let an: u64 = header.ancount.to_u64()
+    let answers: Vec<Record> = Vec.with_capacity<Record>(if an < 32u64 { an } else { 32u64 })
+    for _ in 0u64..an {
+        let rp: (Record, u64) = decode_record_at(packet, pos, false)?
+        answers.push(rp.0)
+        pos = rp.1
+    }
+
+    // 3. Authority section
+    let ns: u64 = header.nscount.to_u64()
+    let authorities: Vec<Record> = Vec.with_capacity<Record>(if ns < 32u64 { ns } else { 32u64 })
+    for _ in 0u64..ns {
+        let rp: (Record, u64) = decode_record_at(packet, pos, false)?
+        authorities.push(rp.0)
+        pos = rp.1
+    }
+
+    // 4. Additional section (extracting RFC 6891 OPT pseudo-record if present)
+    let ar: u64 = header.arcount.to_u64()
+    let additionals: Vec<Record> = Vec.with_capacity<Record>(if ar < 32u64 { ar } else { 32u64 })
+    let edns: Option<Edns> = .None
+    for _ in 0u64..ar {
+        let rp: (Record, u64) = decode_record_at(packet, pos, true)?
+        let rec: Record = rp.0
+        pos = rp.1
+        if rec.rtype is .Opt {
+            if edns.is_some() {
+                fail .MultipleOptRecords
+            }
+            if !rec.name.is_root() {
+                fail .InvalidOptOwner
+            }
+            let opts: Vec<EdnsOption> = match rec.rdata {
+                .Opt(os) => os,
+                _ => Vec.new<EdnsOption>(),
+            }
+            let ext_rc: u8 = ((rec.ttl >> 24u32) & 0xFFu32).to_u8()
+            let ver: u8 = ((rec.ttl >> 16u32) & 0xFFu32).to_u8()
+            let do_bit: bool = (rec.ttl & 0x8000u32) != 0u32
+            let z_fl: u16 = (rec.ttl & 0x7FFFu32).to_u16()
+            let parsed_edns: Edns = Edns {
+                udp_payload_size: rec.rclass.to_u16(),
+                extended_rcode: ext_rc,
+                version: ver,
+                dnssec_ok: do_bit,
+                z_flags: z_fl,
+                options: opts,
+            }
+            header = header.with_extended_rcode(ext_rc)
+            edns = .Some(move parsed_edns)
+        } else {
+            additionals.push(move rec)
+        }
+    }
+
+    Message { header, questions, answers, authorities, additionals, edns }
+}
+
+/// Encode a single Resource Record into `out`, updating `comp` according to RFC 1035 / RFC 3597.
+priv fn encode_record_into(
+    rec: Record,
+    mut out: std.bytes.Bytes,
+    mut comp: NameCompressor,
+    compress: bool,
+) -> () fails { DnsError } {
+    let name_mode: NameWireMode = if compress { .Compressed } else { .Uncompressed }
+    encode_name_into(rec.name, mut out, mut comp, name_mode)?
+    out.push_u16_be(rec.rtype.to_u16())
+    out.push_u16_be(rec.rclass.to_u16())
+    out.push_u32_be(rec.ttl)
+    let rdlen_pos: u64 = out.len()
+    out.push_u16_be(0u16)
+    let rdata_start: u64 = out.len()
+    let rdata_compress: bool = compress && rec.rtype.allows_name_compression()
+    encode_rdata(rec.rdata, mut out, mut comp, rdata_compress)?
+    let rdlen: u64 = out.len() - rdata_start
+    if rdlen > 65535u64 {
+        fail .RdataTooLong { len: rdlen }
+    }
+    out.put_u16_be(rdlen_pos, rdlen.to_u16())
+}
+
+/// Encode a `Message` into DNS wire format.
+/// When `compress` is `true`, RFC 1035 name compression is applied using `NameCompressor`
+/// (`std.SecureMap`), strictly honoring RFC 3597 §4 (never compressing inside non-compressible RDATA).
+pub fn encode_message(msg: Message, compress: bool) -> Vec<u8> fails { DnsError } {
+    let comp: NameCompressor = NameCompressor.new()
+    encode_message_with_compressor(msg, compress, mut comp)?
+}
+
+/// Encode a `Message` using a caller-supplied `NameCompressor` (e.g. custom SipHash seed).
+pub fn encode_message_with_compressor(
+    msg: Message,
+    compress: bool,
+    mut comp: NameCompressor,
+) -> Vec<u8> fails { DnsError } {
+    let qd: u64 = msg.questions.len()
+    let an: u64 = msg.answers.len()
+    let ns: u64 = msg.authorities.len()
+    let ar: u64 = msg.additionals.len() + (if msg.edns.is_some() { 1u64 } else { 0u64 })
+    if qd > 65535u64 || an > 65535u64 || ns > 65535u64 || ar > 65535u64 {
+        fail .MessageTooLarge { len: qd + an + ns + ar }
+    }
+
+    let hdr: Header = Header {
+        qdcount: qd.to_u16(),
+        ancount: an.to_u16(),
+        nscount: ns.to_u16(),
+        arcount: ar.to_u16(),
+        ..msg.header
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    push_header(hdr, mut out)
+
+    let q_mode: NameWireMode = if compress { .Compressed } else { .Uncompressed }
+    for i in 0u64..qd {
+        let q: view Question = msg.questions[i]
+        encode_name_into(q.name, mut out, mut comp, q_mode)?
+        out.push_u16_be(q.qtype.to_u16())
+        out.push_u16_be(q.qclass.to_u16())
+    }
+
+    for i in 0u64..an {
+        encode_record_into(msg.answers[i], mut out, mut comp, compress)?
+    }
+
+    for i in 0u64..ns {
+        encode_record_into(msg.authorities[i], mut out, mut comp, compress)?
+    }
+
+    for i in 0u64..msg.additionals.len() {
+        encode_record_into(msg.additionals[i], mut out, mut comp, compress)?
+    }
+
+    if msg.edns is .Some(ed) {
+        let eff_ext: u8 = if hdr.rcode.high() != 0u8 { hdr.rcode.high() } else { ed.extended_rcode }
+        let opt_edns: Edns = Edns {
+            udp_payload_size: ed.udp_payload_size,
+            extended_rcode: eff_ext,
+            version: ed.version,
+            dnssec_ok: ed.dnssec_ok,
+            z_flags: ed.z_flags,
+            options: ed.options.clone(),
+        }
+        // RFC 6891 §6.1.2: NAME = 0 (root), TYPE = 41 (OPT), CLASS = udp_payload_size, TTL = ext+ver+flags
+        out.push_byte(0u8)
+        out.push_u16_be(41u16)
+        out.push_u16_be(opt_edns.udp_payload_size)
+        out.push_u32_be(opt_edns.ttl_wire())
+        let rdlen_pos: u64 = out.len()
+        out.push_u16_be(0u16)
+        let rdata_start: u64 = out.len()
+        encode_edns_options(opt_edns.options.view_of(), mut out)?
+        let rdlen: u64 = out.len() - rdata_start
+        if rdlen > 65535u64 {
+            fail .RdataTooLong { len: rdlen }
+        }
+        out.put_u16_be(rdlen_pos, rdlen.to_u16())
+    }
+
+    if out.len() > DNS_MAX_MESSAGE_LEN {
+        fail .MessageTooLarge { len: out.len() }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- RFC 1035 §4.2.2 TCP Framing Helpers ---
+
+/// Wrap raw wire DNS bytes with a 2-byte big-endian length prefix (RFC 1035 §4.2.2).
+pub fn encode_tcp_frame_bytes(payload: [u8]) -> Vec<u8> fails { DnsError } {
+    if payload.len() > DNS_MAX_MESSAGE_LEN {
+        fail .MessageTooLarge { len: payload.len() }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + payload.len())
+    out.push_u16_be(payload.len().to_u16())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a `Message` into an RFC 1035 §4.2.2 TCP 2-byte length-prefixed frame.
+pub fn encode_tcp_framed(msg: Message, compress: bool) -> Vec<u8> fails { DnsError } {
+    let wire: Vec<u8> = encode_message(msg, compress)?
+    encode_tcp_frame_bytes(wire.view_of())?
+}
+
+/// Extract the first RFC 1035 §4.2.2 TCP DNS frame payload and return `(payload_bytes, bytes_consumed)`.
+pub fn decode_tcp_frame_bytes(stream: [u8]) -> (Vec<u8>, u64) fails { DnsError } {
+    if stream.len() < 2u64 {
+        fail .InvalidTcpFrame { expected: 2u64, found: stream.len() }
+    }
+    let frame_len: u64 = std.bytes.load_u16_be(stream, 0u64).to_u64()
+    if stream.len() < 2u64 + frame_len {
+        fail .InvalidTcpFrame { expected: 2u64 + frame_len, found: stream.len() }
+    }
+    let payload: Vec<u8> = stream[2u64..2u64 + frame_len].to_vec()
+    (payload, 2u64 + frame_len)
+}
+
+/// Decode one RFC 1035 §4.2.2 TCP-framed DNS `Message`, returning `(Message, bytes_consumed)`.
+pub fn decode_tcp_framed(stream: [u8]) -> (Message, u64) fails { DnsError } {
+    let fp: (Vec<u8>, u64) = decode_tcp_frame_bytes(stream)?
+    let msg: Message = decode_message(fp.0.view_of())?
+    (msg, fp.1)
+}
+
+// --- RFC 8484 DNS over HTTPS (DoH) Helpers ---
+
+/// Encode a `Message` into an RFC 8484 §4.1 `dns` GET query parameter value
+/// (RFC 4648 base64url without `=` padding).
+pub fn encode_doh_query_param(msg: Message, compress: bool) -> str fails { DnsError } {
+    let wire: Vec<u8> = encode_message(msg, compress)?
+    std.enc.base64_str(wire.view_of(), .UrlNoPad)
+}
+
+/// Decode an RFC 8484 §4.1 `dns` GET query parameter value (base64url without `=` padding)
+/// into a DNS `Message`.
+pub fn decode_doh_query_param(param: str) -> Message fails { DnsError } {
+    if param.is_empty() {
+        fail .Empty
+    }
+    let wire: Vec<u8> = try {
+        std.enc.base64_decode_vec(param, .UrlNoPad)?
+    } catch {
+        std.Malformed { at } => fail .InvalidBase64Url { at }
+    }
+    decode_message(wire.view_of())?
+}
+
+/// Encode a `Message` as an RFC 8484 `application/dns-message` HTTP POST body.
+pub fn encode_doh_wire(msg: Message, compress: bool) -> Vec<u8> fails { DnsError } {
+    encode_message(msg, compress)?
+}
+
+/// Decode an RFC 8484 `application/dns-message` HTTP POST body into a `Message`.
+pub fn decode_doh_wire(body: [u8]) -> Message fails { DnsError } {
+    decode_message(body)?
+}

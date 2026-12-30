@@ -1,0 +1,346 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for DNS header fast-path (`peek_header`,
+/// `validate_header`, `encode_header_into`) plus `std.Tape` property & fuzz tests covering
+/// compressed/uncompressed wire round-trips, RFC 4034 §6.1 name ordering laws, TCP/DoH framing,
+/// and trap-free decoding of arbitrary byte streams.
+namespace dns_wire
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_header_happy_path() -> bool fails { DnsError } {
+    let query_pkt: [u8; 33] = [
+        0x12u8, 0x34u8, 0x01u8, 0x20u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x03u8, 0x77u8, 0x77u8, 0x77u8, 0x07u8, 0x65u8, 0x78u8, 0x61u8, 0x6Du8, 0x70u8, 0x6Cu8, 0x65u8,
+        0x03u8, 0x63u8, 0x6Fu8, 0x6Du8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    let valid_q: bool = validate_header(query_pkt)
+    let h: Header = peek_header(query_pkt)?
+
+    let out_buf: [u8; 12] = [0u8; 12]
+    let written: u64 = encode_header_into(h, mut out_buf)?
+    let h2: Header = peek_header(out_buf)?
+
+    let resp_h: Header = Header.response_from(h).with_extended_rcode(1u8)
+    let written2: u64 = encode_header_into(resp_h, mut out_buf)?
+
+    valid_q
+        && written == 12u64
+        && written2 == 12u64
+        && h.id == 0x1234u16
+        && h.rd
+        && h.ad
+        && h2 == h
+        && resp_h.qr is .Response
+        && resp_h.rcode == .BadVers
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_header_error_path() -> bool {
+    let empty: [u8; 0] = []
+    let short: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let impossible_counts: [u8; 12] = [
+        0u8, 1u8, 0u8, 0u8, 0u8, 10u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let tiny_out: [u8; 4] = [0u8; 4]
+
+    let e1: Result<Header, DnsError> = try peek_header(empty)
+    let e2: Result<Header, DnsError> = try peek_header(short)
+    let v1: bool = !validate_header(empty)
+    let v2: bool = !validate_header(short)
+    let v3: bool = !validate_header(impossible_counts)
+    let e3: Result<u64, DnsError> = try encode_header_into(Header.new_query(1u16, true), mut tiny_out)
+
+    e1.is_err() && e2.is_err() && e3.is_err() && v1 && v2 && v3
+}
+
+test "budget: peek_header, validate_header, and encode_header_into execute with 0 heap allocs" {
+    assert zero_alloc_header_happy_path()?
+    assert zero_alloc_header_error_path()
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_label_bytes(mut t: std.Tape) -> Vec<u8> {
+    let alpha: [u8] = "abcXYZ012-_"
+    let len: u64 = 1u64 + t.pick(8u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0u64..len {
+        out.push(alpha[t.pick(alpha.len())])
+    }
+    out
+}
+
+priv fn draw_name(mut t: std.Tape) -> Name {
+    let count: u64 = t.pick(4u64)
+    let labels: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+    for _ in 0u64..count {
+        labels.push(draw_label_bytes(mut t))
+    }
+    Name.from_labels(move labels) ?? Name.root()
+}
+
+priv fn draw_ipv4(mut t: std.Tape) -> Ipv4Addr {
+    Ipv4Addr.new(
+        t.pick(256u64).to_u8(),
+        t.pick(256u64).to_u8(),
+        t.pick(256u64).to_u8(),
+        t.pick(256u64).to_u8(),
+    )
+}
+
+priv fn draw_ipv6(mut t: std.Tape) -> Ipv6Addr {
+    Ipv6Addr.new(
+        t.pick(65536u64).to_u16(),
+        t.pick(65536u64).to_u16(),
+        t.pick(65536u64).to_u16(),
+        t.pick(65536u64).to_u16(),
+        t.pick(65536u64).to_u16(),
+        t.pick(65536u64).to_u16(),
+        t.pick(65536u64).to_u16(),
+        t.pick(65536u64).to_u16(),
+    )
+}
+
+priv fn draw_bytes_vec(mut t: std.Tape, min_len: u64, max_extra: u64) -> Vec<u8> {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_record(mut t: std.Tape, move owner: Name) -> Record {
+    let kind: u64 = t.pick(18u64)
+    let ttl: u32 = t.pick(86400u64).to_u32()
+    let rdata: RData = match kind {
+        0u64 => .A(draw_ipv4(mut t)),
+        1u64 => .Aaaa(draw_ipv6(mut t)),
+        2u64 => .Ns(draw_name(mut t)),
+        3u64 => .Cname(draw_name(mut t)),
+        4u64 => .Ptr(draw_name(mut t)),
+        5u64 => .Mx(MxData { preference: t.pick(100u64).to_u16(), exchange: draw_name(mut t) }),
+        6u64 => .Txt(TxtData { strings: [draw_bytes_vec(mut t, 0u64, 16u64), draw_bytes_vec(mut t, 1u64, 16u64)] }),
+        7u64 => .Soa(SoaData {
+            mname: draw_name(mut t),
+            rname: draw_name(mut t),
+            serial: t.pick(100000u64).to_u32(),
+            refresh: 3600u32,
+            retry: 600u32,
+            expire: 86400u32,
+            minimum: 300u32,
+        }),
+        8u64 => .Srv(SrvData {
+            priority: t.pick(100u64).to_u16(),
+            weight: t.pick(100u64).to_u16(),
+            port: t.pick(65536u64).to_u16(),
+            target: draw_name(mut t),
+        }),
+        9u64 => .Caa(CaaData {
+            flags: if t.pick(2u64) == 0u64 { 0u8 } else { 128u8 },
+            tag: "issue",
+            value: draw_bytes_vec(mut t, 1u64, 12u64),
+        }),
+        10u64 => .Naptr(NaptrData {
+            order: t.pick(100u64).to_u16(),
+            preference: t.pick(100u64).to_u16(),
+            flags: [83u8],
+            services: [83u8, 73u8, 80u8],
+            regexp: Vec.new<u8>(),
+            replacement: draw_name(mut t),
+        }),
+        11u64 => .Hinfo(HinfoData { cpu: draw_bytes_vec(mut t, 1u64, 8u64), os: draw_bytes_vec(mut t, 1u64, 8u64) }),
+        12u64 => .Sshfp(SshfpData { algorithm: 4u8, fp_type: 2u8, fingerprint: draw_bytes_vec(mut t, 4u64, 12u64) }),
+        13u64 => .Tlsa(TlsaData { cert_usage: 3u8, selector: 1u8, matching_type: 1u8, cert_data: draw_bytes_vec(mut t, 4u64, 12u64) }),
+        14u64 => .Dnskey(DnskeyData { flags: 257u16, protocol: 3u8, algorithm: 13u8, public_key: draw_bytes_vec(mut t, 4u64, 16u64) }),
+        15u64 => .Ds(DsData { key_tag: t.pick(65536u64).to_u16(), algorithm: 13u8, digest_type: 2u8, digest: draw_bytes_vec(mut t, 4u64, 16u64) }),
+        16u64 => .Nsec(NsecData {
+            next_domain_name: draw_name(mut t),
+            types: [.A, .Aaaa, .Rrsig, .Nsec],
+        }),
+        _ => .Https(SvcbData {
+            priority: (1u64 + t.pick(10u64)).to_u16(),
+            target: draw_name(mut t),
+            params: [
+                SvcParam { key: .Alpn, value: .Alpn([[104u8, 50u8]]) },
+                SvcParam { key: .Port, value: .Port((1u64 + t.pick(65000u64)).to_u16()) },
+                SvcParam { key: .Ipv4Hint, value: .Ipv4Hint([draw_ipv4(mut t)]) },
+            ],
+        }),
+    }
+    let rtype: RecordType = rdata.record_type()
+    Record { name: owner, rtype, rclass: .In, ttl, rdata }
+}
+
+// --- Property & Fuzz Tests ---
+
+test "property: DNS message encode/decode round-trip (compressed + uncompressed + TCP + DoH)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..18u64 {
+        let shared_name: Name = draw_name(mut t)
+        let qn: u64 = 1u64 + t.pick(2u64)
+        let questions: Vec<Question> = Vec.with_capacity<Question>(qn)
+        for _ in 0u64..qn {
+            let qname: Name = if t.pick(2u64) == 0u64 { shared_name.clone() } else { draw_name(mut t) }
+            questions.push(Question { name: qname, qtype: .A, qclass: .In })
+        }
+
+        let an: u64 = t.pick(4u64)
+        let answers: Vec<Record> = Vec.with_capacity<Record>(an)
+        for _ in 0u64..an {
+            let owner: Name = if t.pick(2u64) == 0u64 { shared_name.clone() } else { draw_name(mut t) }
+            answers.push(draw_record(mut t, move owner))
+        }
+
+        let nsn: u64 = t.pick(2u64)
+        let authorities: Vec<Record> = Vec.with_capacity<Record>(nsn)
+        for _ in 0u64..nsn {
+            let auth_owner: Name = shared_name.clone()
+            authorities.push(draw_record(mut t, move auth_owner))
+        }
+
+        let has_edns: bool = t.pick(2u64) == 1u64
+        let rcode_val: u16 = if has_edns { t.pick(24u64).to_u16() } else { t.pick(11u64).to_u16() }
+        let rcode: ResponseCode = ResponseCode.from_u16(rcode_val)
+        let edns: Option<Edns> = if has_edns {
+            let opts: Vec<EdnsOption> = Vec.new<EdnsOption>()
+            if t.pick(2u64) == 1u64 {
+                opts.push(.Nsid(draw_bytes_vec(mut t, 0u64, 6u64)))
+            }
+            if t.pick(2u64) == 1u64 {
+                opts.push(.Padding(draw_bytes_vec(mut t, 0u64, 8u64)))
+            }
+            if t.pick(2u64) == 1u64 {
+                opts.push(.ExtendedDnsError(ExtendedDnsError { info_code: t.pick(30u64).to_u16(), extra_text: "ok" }))
+            }
+            .Some(Edns {
+                udp_payload_size: (512u64 + t.pick(3584u64)).to_u16(),
+                extended_rcode: rcode.high(),
+                version: 0u8,
+                dnssec_ok: t.pick(2u64) == 1u64,
+                z_flags: 0u16,
+                options: opts,
+            })
+        } else {
+            .None
+        }
+
+        let hdr: Header = Header {
+            id: t.pick(65536u64).to_u16(),
+            qr: if t.pick(2u64) == 0u64 { .Query } else { .Response },
+            opcode: OpCode.from_u8(t.pick(7u64).to_u8()),
+            aa: t.pick(2u64) == 1u64,
+            tc: false,
+            rd: t.pick(2u64) == 1u64,
+            ra: t.pick(2u64) == 1u64,
+            z: false,
+            ad: t.pick(2u64) == 1u64,
+            cd: t.pick(2u64) == 1u64,
+            rcode,
+            qdcount: questions.len().to_u16(),
+            ancount: answers.len().to_u16(),
+            nscount: authorities.len().to_u16(),
+            arcount: if has_edns { 1u16 } else { 0u16 },
+        }
+
+        let msg: Message = Message {
+            header: hdr,
+            questions,
+            answers,
+            authorities,
+            additionals: Vec.new<Record>(),
+            edns,
+        }
+
+        // Compressed and uncompressed wire round-trips
+        let wire_c: Vec<u8> = encode_message(msg, true)?
+        let wire_u: Vec<u8> = encode_message(msg, false)?
+        assert wire_c.len() <= wire_u.len()
+        assert validate_header(wire_c.view_of())
+        assert decode_message(wire_c.view_of())? == msg
+        assert decode_message(wire_u.view_of())? == msg
+
+        // TCP framing round-trip
+        let tcp: Vec<u8> = encode_tcp_framed(msg, true)?
+        let tcp_dec: (Message, u64) = decode_tcp_framed(tcp.view_of())?
+        assert tcp_dec.0 == msg
+        assert tcp_dec.1 == tcp.len()
+
+        // DoH base64url round-trip
+        let doh: str = encode_doh_query_param(msg, true)?
+        assert decode_doh_query_param(doh)? == msg
+    }
+}
+
+test "property: Name presentation round-trip and RFC 4034 §6.1 total order laws" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let a: Name = draw_name(mut t)
+        let b: Name = draw_name(mut t)
+        let c: Name = draw_name(mut t)
+
+        // Presentation round-trip and case-insensitive equality
+        assert Name.parse(a.to_ascii())? == a
+        assert a == a.to_lowercase()
+
+        // Reflexivity & antisymmetry
+        assert std.Ord.cmp(a, a) is .Equal
+        let ab: Ordering = std.Ord.cmp(a, b)
+        let ba: Ordering = std.Ord.cmp(b, a)
+        match ab {
+            .Less => assert ba is .Greater,
+            .Equal => {
+                assert ba is .Equal
+                assert a == b
+            },
+            .Greater => assert ba is .Less,
+        }
+
+        // Transitivity
+        let bc: Ordering = std.Ord.cmp(b, c)
+        let ac: Ordering = std.Ord.cmp(a, c)
+        if (ab is .Less) && (bc is .Less) {
+            assert ac is .Less
+        }
+    }
+}
+
+test "fuzz: arbitrary raw bytes never trap in decode_message, TCP/DoH decoders, or parse_zone" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let hdr_prefixes: [Vec<u8>; 4] = [
+        Vec.new<u8>(),
+        [0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        [0u8, 1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8],
+        [0u8, 1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+    ]
+    for _ in 0u64..40u64 {
+        let pfx: view Vec<u8> = hdr_prefixes[t.pick(4u64)]
+        let tail: Vec<u8> = draw_bytes_vec(mut t, 0u64, 72u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pfx.len() + tail.len())
+        buf.push_bytes(pfx.view_of())
+        buf.push_bytes(tail.view_of())
+        let raw: [u8] = buf.view_of()
+
+        let _ = validate_header(raw)
+        let r_hdr: Result<Header, DnsError> = try peek_header(raw)
+        assert r_hdr.is_ok() || r_hdr.is_err()
+
+        let r_msg: Result<Message, DnsError> = try decode_message(raw)
+        assert r_msg.is_ok() || r_msg.is_err()
+
+        let r_tcp: Result<(Message, u64), DnsError> = try decode_tcp_framed(raw)
+        assert r_tcp.is_ok() || r_tcp.is_err()
+
+        // Fuzz DoH and zonefile parser on valid UTF-8 strings derived from random ASCII bytes
+        let ascii: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tail.len())
+        for i in 0u64..tail.len() {
+            ascii.push_byte(tail[i] & 0x7Fu8)
+        }
+        let s: str = ascii.to_str() ?? ""
+        let r_doh: Result<Message, DnsError> = try decode_doh_query_param(s)
+        assert r_doh.is_ok() || r_doh.is_err()
+
+        let r_zone: Result<Zone, DnsError> = try parse_zone(s, .Some(Name.root()))
+        assert r_zone.is_ok() || r_zone.is_err()
+    }
+}

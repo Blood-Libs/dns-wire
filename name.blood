@@ -1,0 +1,655 @@
+/// RFC 1035 domain names, RFC 4034 §6.1 canonical ordering, anti-DoS wire decoder,
+/// and HashDoS-resistant RFC 1035 compression encoder backed by `std.SecureMap` (`caps: []`).
+namespace dns_wire
+
+/// Maximum length in octets of a single DNS label (RFC 1035 §2.3.4).
+pub const DNS_MAX_LABEL_LEN: u64 = 63u64
+
+/// Maximum uncompressed wire length in octets of a DNS domain name (RFC 1035 §2.3.4).
+pub const DNS_MAX_NAME_LEN: u64 = 255u64
+
+/// Maximum number of compression pointer hops permitted while decoding a single domain name.
+pub const DNS_MAX_POINTER_JUMPS: u64 = 128u64
+
+/// Maximum offset representable by a 14-bit RFC 1035 compression pointer (`0x3FFF`).
+pub const DNS_MAX_POINTER_OFFSET: u64 = 0x3FFFu64
+
+/// Convert a single ASCII byte to lowercase (`A..=Z` -> `a..=z`).
+@inline
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Compare two raw label slices case-insensitively per RFC 4034 §6.1 (lowercase octet-by-octet).
+priv fn cmp_label_ci(a: [u8], b: [u8]) -> Ordering {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let la: u8 = ascii_lower_byte(a[i])
+        let lb: u8 = ascii_lower_byte(b[i])
+        if la < lb {
+            return .Less
+        }
+        if la > lb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Case-insensitive equality of two raw label slices.
+priv fn eq_label_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// A validated RFC 1035 fully-qualified DNS domain name.
+///
+/// Labels are stored in wire order (leftmost/most-specific first, excluding the trailing
+/// root empty label) preserving original octet case per RFC 4343. Equality (`std.Eq`),
+/// hashing (`std.Hash`, `std.SipHash`), and ordering (`std.Ord`) are ASCII case-insensitive
+/// and follow RFC 4034 §6.1 canonical DNS name order.
+pub struct Name {
+    priv labels: Vec<Vec<u8>>,
+}
+
+/// Construct the root domain name `.`.
+pub fn Name.root() -> Name {
+    Name { labels: Vec.new<Vec<u8>>() }
+}
+
+/// Construct a `Name` from raw label byte vectors, enforcing RFC 1035 §2.3.4 length limits
+/// (`1 <= label.len() <= 63` and total uncompressed wire length `<= 255`).
+pub fn Name.from_labels(move labels: Vec<Vec<u8>>) -> Name fails { DnsError } {
+    let wire_len: u64 = 1u64
+    for i in 0u64..labels.len() {
+        let l: u64 = labels[i].len()
+        if l == 0u64 {
+            fail .EmptyLabel { at: i }
+        }
+        if l > DNS_MAX_LABEL_LEN {
+            fail .LabelTooLong { len: l }
+        }
+        wire_len += 1u64 + l
+        if wire_len > DNS_MAX_NAME_LEN {
+            fail .NameTooLong { len: wire_len }
+        }
+    }
+    Name { labels }
+}
+
+/// Return `true` if this domain name is the root `.`.
+pub fn Name.is_root(n: Name) -> bool {
+    n.labels.is_empty()
+}
+
+/// Return the number of non-root labels in this domain name (`0` for `.`).
+pub fn Name.label_count(n: Name) -> u64 {
+    n.labels.len()
+}
+
+/// Borrow the labels slice in wire order (leftmost first).
+pub fn Name.labels(n: Name) -> [Vec<u8>] {
+    n.labels.view_of()
+}
+
+/// Return the uncompressed RFC 1035 wire length of this domain name in octets (`1..=255`).
+pub fn Name.wire_len(n: Name) -> u64 {
+    let total: u64 = 1u64
+    for i in 0u64..n.labels.len() {
+        total += 1u64 + n.labels[i].len()
+    }
+    total
+}
+
+/// Return the parent domain name (dropping the leftmost label), or `.None` for the root `.`.
+pub fn Name.parent(n: Name) -> Option<Name> {
+    if n.labels.is_empty() {
+        return .None
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n.labels.len() - 1u64)
+    for i in 1u64..n.labels.len() {
+        out.push(n.labels[i].clone())
+    }
+    .Some(Name { labels: out })
+}
+
+/// Return `true` if `child` is equal to or a subdomain of `parent` (ASCII case-insensitive).
+/// Every domain name is a subdomain of the root `.`.
+pub fn Name.is_subdomain_of(child: Name, parent: Name) -> bool {
+    let cl: u64 = child.labels.len()
+    let pl: u64 = parent.labels.len()
+    if pl > cl {
+        return false
+    }
+    let offset: u64 = cl - pl
+    for i in 0u64..pl {
+        if !eq_label_ci(child.labels[offset + i].view_of(), parent.labels[i].view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Return a copy of `n` with all ASCII uppercase letters in its labels converted to lowercase.
+pub fn Name.to_lowercase(n: Name) -> Name {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n.labels.len())
+    for i in 0u64..n.labels.len() {
+        let src: [u8] = n.labels[i].view_of()
+        let dst: Vec<u8> = Vec.with_capacity<u8>(src.len())
+        for j in 0u64..src.len() {
+            dst.push(ascii_lower_byte(src[j]))
+        }
+        out.push(move dst)
+    }
+    Name { labels: out }
+}
+
+/// Concatenate a relative name onto an origin domain name, validating total length <= 255 bytes.
+pub fn Name.append_origin(rel: Name, origin: Name) -> Name fails { DnsError } {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(rel.labels.len() + origin.labels.len())
+    for i in 0u64..rel.labels.len() {
+        out.push(rel.labels[i].clone())
+    }
+    for j in 0u64..origin.labels.len() {
+        out.push(origin.labels[j].clone())
+    }
+    Name.from_labels(move out)?
+}
+
+/// Check if an ASCII octet needs `\` escaping in RFC 1035 master-file presentation format.
+priv fn needs_backslash_escape(b: u8) -> bool {
+    b == 46u8 || b == 92u8 || b == 34u8 || b == 40u8 || b == 41u8 || b == 59u8 || b == 64u8 || b == 36u8
+}
+
+/// Format this domain name in RFC 1035 ASCII presentation format with trailing dot (e.g. `"example.com."`).
+/// Special characters and non-printable octets are escaped per RFC 1035 §5.1 (`\.`, `\\`, `\DDD`).
+pub fn Name.to_ascii(n: Name) -> str {
+    if n.labels.is_empty() {
+        return "."
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.wire_len())
+    for i in 0u64..n.labels.len() {
+        let lbl: [u8] = n.labels[i].view_of()
+        for j in 0u64..lbl.len() {
+            let b: u8 = lbl[j]
+            if needs_backslash_escape(b) {
+                out.push_byte(92u8)
+                out.push_byte(b)
+            } else if b <= 32u8 || b >= 127u8 {
+                // Decimal \DDD escape (RFC 1035 §5.1)
+                let v: u64 = b.to_u64()
+                out.push_byte(92u8)
+                out.push_byte((48u64 + (v / 100u64)).to_u8())
+                out.push_byte((48u64 + ((v / 10u64) % 10u64)).to_u8())
+                out.push_byte((48u64 + (v % 10u64)).to_u8())
+            } else {
+                out.push_byte(b)
+            }
+        }
+        out.push_byte(46u8)
+    }
+    out.to_str() ?? "."
+}
+
+/// Parse a domain name from ASCII/presentation format (`"."`, `"example.com."`, or `"example.com"`),
+/// supporting RFC 1035 `\.`, `\\`, and `\DDD` (decimal octet) escapes.
+pub fn Name.parse(s: str) -> Name fails { DnsError } {
+    parse_name_raw(s)?
+}
+
+/// Parse a domain name in zonefile context: `"@"` expands to `origin`, names ending in an
+/// unescaped `"."` are treated as absolute, and relative names are appended to `origin`.
+pub fn Name.parse_with_origin(s: str, origin: Option<Name>, line: u64) -> Name fails { DnsError } {
+    if s.is_empty() {
+        fail .InvalidName { at: 0u64 }
+    }
+    if s == "@" {
+        let .Some(orig) = origin else { fail .MissingOrigin { line } }
+        return orig.clone()
+    }
+    if s == "." {
+        return Name.root()
+    }
+    let parsed: (Name, bool) = parse_name_with_fqdn_flag(s)?
+    let name: Name = parsed.0
+    let is_fqdn: bool = parsed.1
+    if is_fqdn {
+        name
+    } else {
+        let .Some(orig) = origin else { fail .MissingOrigin { line } }
+        name.append_origin(orig)?
+    }
+}
+
+/// Internal parser returning both the `Name` and whether it ended with an unescaped trailing dot.
+priv fn parse_name_with_fqdn_flag(s: str) -> (Name, bool) fails { DnsError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    if n == 1u64 && s.byte(0u64) == 46u8 {
+        return (Name.root(), true)
+    }
+    let labels: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let cur: Vec<u8> = Vec.new<u8>()
+    let wire_len: u64 = 1u64
+    let pos: u64 = 0u64
+    let ended_with_dot: bool = false
+
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if b == 46u8 {
+            if cur.is_empty() {
+                fail .EmptyLabel { at: pos }
+            }
+            if cur.len() > DNS_MAX_LABEL_LEN {
+                fail .LabelTooLong { len: cur.len() }
+            }
+            wire_len += 1u64 + cur.len()
+            if wire_len > DNS_MAX_NAME_LEN {
+                fail .NameTooLong { len: wire_len }
+            }
+            labels.push(std.mem.take(mut cur))
+            pos += 1u64
+            if pos == n {
+                ended_with_dot = true
+            }
+        } else if b == 92u8 {
+            pos += 1u64
+            if pos >= n {
+                fail .InvalidName { at: pos }
+            }
+            let e: u8 = s.byte(pos)
+            if e >= 48u8 && e <= 57u8 {
+                if pos + 2u64 >= n {
+                    fail .InvalidName { at: pos }
+                }
+                let d1: u8 = s.byte(pos + 1u64)
+                let d2: u8 = s.byte(pos + 2u64)
+                if d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+                    fail .InvalidName { at: pos }
+                }
+                let val: u64 = (e - 48u8).to_u64() * 100u64
+                    + (d1 - 48u8).to_u64() * 10u64
+                    + (d2 - 48u8).to_u64()
+                if val > 255u64 {
+                    fail .InvalidName { at: pos }
+                }
+                cur.push(val.to_u8())
+                pos += 3u64
+            } else {
+                cur.push(e)
+                pos += 1u64
+            }
+            if cur.len() > DNS_MAX_LABEL_LEN {
+                fail .LabelTooLong { len: cur.len() }
+            }
+        } else {
+            cur.push(b)
+            pos += 1u64
+            if cur.len() > DNS_MAX_LABEL_LEN {
+                fail .LabelTooLong { len: cur.len() }
+            }
+        }
+    }
+
+    if !cur.is_empty() {
+        wire_len += 1u64 + cur.len()
+        if wire_len > DNS_MAX_NAME_LEN {
+            fail .NameTooLong { len: wire_len }
+        }
+        labels.push(move cur)
+    }
+
+    (Name { labels }, ended_with_dot)
+}
+
+/// Internal helper for `Name.parse`.
+priv fn parse_name_raw(s: str) -> Name fails { DnsError } {
+    let parsed: (Name, bool) = parse_name_with_fqdn_flag(s)?
+    parsed.0
+}
+
+/// Encode a `Name` in uncompressed RFC 1035 wire format (preserving label case).
+pub fn Name.to_wire_uncompressed(n: Name) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.wire_len())
+    push_name_uncompressed(n, mut out, false)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a `Name` in RFC 4034 §6.2 canonical wire format (uncompressed, ASCII lowercase).
+pub fn Name.to_wire_canonical(n: Name) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.wire_len())
+    push_name_uncompressed(n, mut out, true)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Append a `Name` in uncompressed wire format to `out`.
+pub fn push_name_uncompressed(n: Name, mut out: std.bytes.Bytes, lowercase: bool) {
+    for i in 0u64..n.labels.len() {
+        let lbl: [u8] = n.labels[i].view_of()
+        out.push_byte(lbl.len().to_u8())
+        if lowercase {
+            for j in 0u64..lbl.len() {
+                out.push_byte(ascii_lower_byte(lbl[j]))
+            }
+        } else {
+            out.push_bytes(lbl)
+        }
+    }
+    out.push_byte(0u8)
+}
+
+/// Build the canonical lowercase wire suffix starting at label index `start_label`.
+priv fn build_suffix_key(n: Name, start_label: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in start_label..n.labels.len() {
+        let lbl: [u8] = n.labels[i].view_of()
+        out.push(lbl.len().to_u8())
+        for j in 0u64..lbl.len() {
+            out.push(ascii_lower_byte(lbl[j]))
+        }
+    }
+    out.push(0u8)
+    out
+}
+
+/// Case-insensitive `std.Eq` for `Name` (RFC 4343).
+impl std.Eq for Name {
+    fn eq(a: Self, b: Self) -> bool {
+        let n: u64 = a.labels.len()
+        if n != b.labels.len() {
+            return false
+        }
+        for i in 0u64..n {
+            if !eq_label_ci(a.labels[i].view_of(), b.labels[i].view_of()) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Canonical RFC 4034 §6.1 DNS name ordering for `Name`:
+/// compares labels from rightmost (TLD) to leftmost, octet-by-octet in ASCII lowercase,
+/// with parent names sorting strictly before their subdomains.
+impl std.Ord for Name {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let na: u64 = a.labels.len()
+        let nb: u64 = b.labels.len()
+        let common: u64 = if na < nb { na } else { nb }
+        for step in 0u64..common {
+            let ia: u64 = na - 1u64 - step
+            let ib: u64 = nb - 1u64 - step
+            let c: Ordering = cmp_label_ci(a.labels[ia].view_of(), b.labels[ib].view_of())
+            if !(c is .Equal) {
+                return c
+            }
+        }
+        if na < nb {
+            .Less
+        } else if na > nb {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    fn unordered(_x: Self) -> bool { false }
+}
+
+/// Case-insensitive FNV-1a `std.Hash` for `Name` consistent with `std.Eq`.
+impl std.Hash for Name {
+    fn hash(x: Self) -> u64 {
+        let h: u64 = std.hash.FNV_BASIS
+        for i in 0u64..x.labels.len() {
+            let lbl: [u8] = x.labels[i].view_of()
+            h = (h ^ lbl.len()).wrapping_mul(std.hash.FNV_PRIME)
+            for j in 0u64..lbl.len() {
+                h = (h ^ ascii_lower_byte(lbl[j]).to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+            }
+        }
+        (h ^ 0u64).wrapping_mul(std.hash.FNV_PRIME)
+    }
+}
+
+/// Case-insensitive `std.SipHash` for `Name` so `Name` can be used directly as a key in `std.SecureMap`.
+impl std.SipHash for Name {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let wire: Vec<u8> = x.to_wire_canonical()
+        key.hash13(wire.view_of())
+    }
+}
+
+/// Human-readable `std.Show` for `Name` (RFC 1035 ASCII presentation format).
+impl std.Show for Name {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_ascii())
+    }
+}
+
+/// Decode an RFC 1035 domain name from `packet` starting at byte offset `start`.
+///
+/// Returns `(decoded_name, next_offset)` where `next_offset` is the byte immediately
+/// following the name (or immediately following the first compression pointer).
+///
+/// Anti-DoS invariants strictly enforced:
+/// - Rejects forward pointers (`target > current_offset`) and out-of-bounds targets.
+/// - Rejects self-pointers and pointer cycles (tracks every visited pointer site and target
+///   in a stack-allocated fixed buffer with zero extra heap allocations).
+/// - Rejects chains exceeding `DNS_MAX_POINTER_JUMPS` (128 hops).
+/// - Rejects reserved label type bits (`0x40`, `0x80`).
+/// - Rejects labels `> 63` bytes and total uncompressed names `> 255` bytes.
+pub fn decode_name_at(packet: [u8], start: u64) -> (Name, u64) fails { DnsError } {
+    let plen: u64 = packet.len()
+    if start >= plen {
+        fail .Truncated { at: start, needed: 1u64 }
+    }
+
+    let labels: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let visited_sites: [u16; 128] = [0u16; 128]
+    let visited_targets: [u16; 128] = [0u16; 128]
+    let jumps: u64 = 0u64
+    let wire_len: u64 = 0u64
+    let cur: u64 = start
+    let next_after: u64 = start
+    let jumped: bool = false
+
+    loop {
+        if cur >= plen {
+            fail .Truncated { at: cur, needed: 1u64 }
+        }
+        let len_byte: u8 = packet[cur]
+        let tag: u8 = len_byte & 0xC0u8
+
+        if len_byte == 0u8 {
+            wire_len += 1u64
+            if wire_len > DNS_MAX_NAME_LEN {
+                fail .NameTooLong { len: wire_len }
+            }
+            if !jumped {
+                next_after = cur + 1u64
+            }
+            break
+        } else if tag == 0x00u8 {
+            let lbl_len: u64 = len_byte.to_u64()
+            if lbl_len > DNS_MAX_LABEL_LEN {
+                fail .LabelTooLong { len: lbl_len }
+            }
+            if cur + 1u64 + lbl_len > plen {
+                fail .Truncated { at: cur + 1u64, needed: cur + 1u64 + lbl_len - plen }
+            }
+            // Account for this label plus at least 1 byte for the eventual root terminator.
+            wire_len += 1u64 + lbl_len
+            if wire_len + 1u64 > DNS_MAX_NAME_LEN {
+                fail .NameTooLong { len: wire_len + 1u64 }
+            }
+            let lbl: Vec<u8> = Vec.with_capacity<u8>(lbl_len)
+            for i in 0u64..lbl_len {
+                lbl.push(packet[cur + 1u64 + i])
+            }
+            labels.push(move lbl)
+            cur += 1u64 + lbl_len
+        } else if tag == 0xC0u8 {
+            if cur + 1u64 >= plen {
+                fail .Truncated { at: cur + 1u64, needed: 1u64 }
+            }
+            let hi: u64 = (len_byte & 0x3Fu8).to_u64()
+            let lo: u64 = packet[cur + 1u64].to_u64()
+            let target: u64 = (hi << 8u64) | lo
+
+            if target >= plen {
+                fail .InvalidPointer { at: cur, target }
+            }
+            if target == cur {
+                fail .PointerLoop { at: cur }
+            }
+            if target > cur {
+                fail .ForwardPointer { at: cur, target }
+            }
+
+            // Detect both direct pointer cycles and label-advance cycles returning to a prior pointer/target.
+            let cur_u16: u16 = cur.to_u16()
+            let tgt_u16: u16 = target.to_u16()
+            for j in 0u64..jumps {
+                if visited_sites[j] == cur_u16 || visited_targets[j] == tgt_u16 {
+                    fail .PointerLoop { at: cur }
+                }
+            }
+            if jumps >= DNS_MAX_POINTER_JUMPS {
+                fail .PointerDepthExceeded { at: cur }
+            }
+            visited_sites[jumps] = cur_u16
+            visited_targets[jumps] = tgt_u16
+            jumps += 1u64
+
+            if !jumped {
+                next_after = cur + 2u64
+                jumped = true
+            }
+            cur = target
+        } else {
+            fail .InvalidLabelType { at: cur, bits: tag }
+        }
+    }
+
+    (Name { labels }, next_after)
+}
+
+/// HashDoS-resistant RFC 1035 domain-name compression table backed by `std.SecureMap` (`caps: []`).
+///
+/// Maps canonical lowercase uncompressed label suffixes to their earliest 14-bit wire offset
+/// (`<= 0x3FFF`) inside the message buffer.
+pub struct NameCompressor {
+    priv offsets: std.SecureMap<Vec<u8>, u16>,
+}
+
+/// Construct a deterministic `NameCompressor` with a fixed SipHash-1-3 key (`caps: []`).
+pub fn NameCompressor.new() -> NameCompressor {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        0x64u8, 0x6Eu8, 0x73u8, 0x5Fu8, 0x77u8, 0x69u8, 0x72u8, 0x65u8,
+        0x31u8, 0x30u8, 0x33u8, 0x35u8, 0x45u8, 0x44u8, 0x4Eu8, 0x53u8,
+    ])
+    NameCompressor { offsets: std.SecureMap.with_key<Vec<u8>, u16>(key) }
+}
+
+/// Construct a `NameCompressor` with a caller-supplied 128-bit SipHash seed (`caps: []`).
+pub fn NameCompressor.with_seed(k0: u64, k1: u64) -> NameCompressor {
+    let kb: [u8; 16] = [
+        (k0 & 0xFFu64).to_u8(),
+        ((k0 >> 8u64) & 0xFFu64).to_u8(),
+        ((k0 >> 16u64) & 0xFFu64).to_u8(),
+        ((k0 >> 24u64) & 0xFFu64).to_u8(),
+        ((k0 >> 32u64) & 0xFFu64).to_u8(),
+        ((k0 >> 40u64) & 0xFFu64).to_u8(),
+        ((k0 >> 48u64) & 0xFFu64).to_u8(),
+        ((k0 >> 56u64) & 0xFFu64).to_u8(),
+        (k1 & 0xFFu64).to_u8(),
+        ((k1 >> 8u64) & 0xFFu64).to_u8(),
+        ((k1 >> 16u64) & 0xFFu64).to_u8(),
+        ((k1 >> 24u64) & 0xFFu64).to_u8(),
+        ((k1 >> 32u64) & 0xFFu64).to_u8(),
+        ((k1 >> 40u64) & 0xFFu64).to_u8(),
+        ((k1 >> 48u64) & 0xFFu64).to_u8(),
+        ((k1 >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes(kb)
+    NameCompressor { offsets: std.SecureMap.with_key<Vec<u8>, u16>(key) }
+}
+
+/// Wire encoding mode for RFC 1035 domain names.
+@derive(Copy, Eq, Show)
+pub enum NameWireMode {
+    /// Emit RFC 1035 compression pointers when a matching suffix is in `NameCompressor` (preserving case).
+    Compressed,
+    /// Emit uncompressed labels preserving original octet case (required by RFC 3597 §4 for modern RRtypes).
+    Uncompressed,
+    /// Emit uncompressed ASCII-lowercase labels (RFC 4034 §6.2 DNSSEC canonical wire form).
+    CanonicalLowercase,
+}
+
+/// Encode `name` into `out` according to `mode`, applying RFC 1035 suffix compression
+/// when `mode` is `NameWireMode.Compressed`.
+///
+/// Per RFC 3597 §4, when `mode` is not `.Compressed` (for example inside SRV, CAA, SVCB/HTTPS,
+/// DNSSEC, or unknown RRtype RDATA), neither are pointers emitted nor are offsets recorded
+/// into the compression dictionary.
+pub fn encode_name_into(
+    name: Name,
+    mut out: std.bytes.Bytes,
+    mut comp: NameCompressor,
+    mode: NameWireMode,
+) -> () fails { DnsError } {
+    if name.labels.is_empty() {
+        out.push_byte(0u8)
+        return
+    }
+
+    match mode {
+        .Uncompressed => {
+            push_name_uncompressed(name, mut out, false)
+            return
+        },
+        .CanonicalLowercase => {
+            push_name_uncompressed(name, mut out, true)
+            return
+        },
+        .Compressed => {},
+    }
+
+    let n_labels: u64 = name.labels.len()
+    for i in 0u64..n_labels {
+        let suffix: Vec<u8> = build_suffix_key(name, i)
+        let hit: Option<u64> = comp.offsets.index_of_slice_opt(suffix.view_of())
+        if hit is .Some(idx) {
+            let vals: [u16] = comp.offsets.values_view()
+            let ptr_off: u16 = vals[idx]
+            out.push_u16_be(0xC000u16 | ptr_off)
+            return
+        }
+        let cur_off: u64 = out.len()
+        if cur_off <= DNS_MAX_POINTER_OFFSET {
+            comp.offsets.insert(move suffix, cur_off.to_u16())
+        }
+        let lbl: [u8] = name.labels[i].view_of()
+        if lbl.len() > DNS_MAX_LABEL_LEN {
+            fail .LabelTooLong { len: lbl.len() }
+        }
+        out.push_byte(lbl.len().to_u8())
+        out.push_bytes(lbl)
+    }
+    out.push_byte(0u8)
+}
